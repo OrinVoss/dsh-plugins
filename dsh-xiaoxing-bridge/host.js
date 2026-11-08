@@ -46,8 +46,8 @@
  * 自己重启任何实例。
  */
 
-import { appendFileSync, existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
@@ -60,6 +60,8 @@ import {
   ensureDirs,
   pathsOf,
   PROTOCOL_VERSION,
+  writeJsonAtomic,
+  readJsonFile,
 } from './bridge-core.js'
 
 export const name = 'xiaoxing-bridge'
@@ -342,6 +344,7 @@ export function apply(ctx, rawConfig) {
     applySessionTitle(agent, task.taskId)
     applyTaskPermission(agent, task.risk, task.permission)
     await applyTaskModel(sessionId, task)
+    taskSessions.set(sessionId, { taskId: task.taskId, workdir })
     log(`为 ${task.taskId} 新建会话 ${sessionId}（cwd=${workdir}，agentPreset=${agentPreset || '（实例默认）'}）`)
     return {
       sessionId,
@@ -387,6 +390,114 @@ export function apply(ctx, rawConfig) {
     } catch (error) {
       log(`归档任务会话失败（${taskId}）：${error?.message} —— 不影响任务`)
       return false
+    }
+  }
+
+  // ── 方案 3：工具级审批转告（2026-11-08 用户选）────────────────────────
+  //
+  // 任务会话里 DSH 弹审批时（workspace-write + approval=ask），桥不直接答：
+  //   ① 挂起这个审批（返回一个 promise，DSH 会等它）
+  //   ② 写 progress.jsonl + outbox.pendingApproval，小星轮询到后推给用户
+  //   ③ 用户在 `_bridge/decisions/<approvalId>.json` 里给决定（小星写）
+  //   ④ tick 扫到决定 → resolve('allowed-once' | 'rejected')
+  // 超时（默认 10 分钟）按拒绝处理，避免任务永远挂着。
+  const taskSessions = new Map() // sessionId → { taskId, workdir }
+  const pendingApprovals = new Map() // approvalId → { resolve, taskId, workdir, timer }
+  let approvalSeq = 0
+  const decisionsDir = join(dirs.root, 'decisions')
+
+  function outboxFileOf(taskId) {
+    return join(dirs.outboxDir, `${taskId}.json`)
+  }
+
+  function appendBridgeProgress(workdir, event) {
+    try {
+      mkdirSync(workdir, { recursive: true })
+      appendFileSync(join(workdir, 'progress.jsonl'), `${JSON.stringify({ ts: Date.now(), ...event })}\n`, 'utf8')
+    } catch (error) {
+      log(`写 progress 失败（${workdir}）：${error?.message}`)
+    }
+  }
+
+  async function setPendingApprovalInOutbox(taskId, pending) {
+    try {
+      const read = readJsonFile(outboxFileOf(taskId))
+      const outbox = read.ok && read.value ? read.value : {}
+      outbox.pendingApproval = pending
+      outbox.updatedAt = Date.now()
+      writeJsonAtomic(outboxFileOf(taskId), outbox)
+    } catch (error) {
+      log(`写 pendingApproval 失败（${taskId}）：${error?.message}`)
+    }
+  }
+
+  function decidePendingApproval(approvalId, approved, note = '') {
+    const pending = pendingApprovals.get(approvalId)
+    if (!pending) return false
+    pendingApprovals.delete(approvalId)
+    clearTimeout(pending.timer)
+    const outcome = approved ? 'allowed-once' : 'rejected'
+    appendBridgeProgress(pending.workdir, {
+      type: approved ? 'approval_allowed' : 'approval_rejected',
+      text: note || (approved ? '用户批准了这个工具操作' : '用户拒绝了这个工具操作'),
+      data: { approvalId, outcome },
+    })
+    pending.resolve(outcome)
+    log(`工具审批 ${approvalId} → ${outcome}（task=${pending.taskId}）`)
+    return true
+  }
+
+  async function handleApprovalRequest(req) {
+    // 只看自己任务的会话；别的（用户自己的会话）交给下游处理
+    const sessionId = req?.agent?.session?.id
+    const info = sessionId ? taskSessions.get(sessionId) : undefined
+    if (!info) return null // 返回 null 表示"不是我该答的"
+    const approvalId = `apv_${Date.now()}_${++approvalSeq}`
+    const toolName = String(req?.toolName ?? req?.tool ?? '（未知工具）')
+    const reason = String(req?.reason ?? '')
+    appendBridgeProgress(info.workdir, {
+      type: 'approval_requested',
+      tool: toolName,
+      text: `需要审批：${toolName}${reason ? `（${reason}）` : ''} —— 等你点头（approvalId=${approvalId}）`,
+      data: { approvalId, toolName, reason },
+    })
+    await setPendingApprovalInOutbox(info.taskId, { approvalId, toolName, reason, at: Date.now() })
+    const outcome = await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        pendingApprovals.delete(approvalId)
+        log(`工具审批 ${approvalId} 超时 → 按拒绝处理`)
+        appendBridgeProgress(info.workdir, { type: 'approval_timeout', text: '审批超时，按拒绝处理', data: { approvalId } })
+        resolve('rejected')
+      }, Math.max(10_000, numberOr(config.toolApprovalTimeoutMs, 600_000)))
+      pendingApprovals.set(approvalId, { resolve, taskId: info.taskId, workdir: info.workdir, timer })
+    })
+    await setPendingApprovalInOutbox(info.taskId, null)
+    return outcome
+  }
+
+  /** tick 里扫决定文件（小星写入 `_bridge/decisions/<approvalId>.json`）。 */
+  function drainApprovalDecisions() {
+    if (pendingApprovals.size === 0) return
+    let entries = []
+    try {
+      mkdirSync(decisionsDir, { recursive: true })
+      entries = readdirSync(decisionsDir)
+    } catch {
+      return
+    }
+    for (const name of entries) {
+      if (!name.endsWith('.json')) continue
+      const approvalId = name.slice(0, -5)
+      if (!pendingApprovals.has(approvalId)) continue
+      try {
+        const read = readJsonFile(join(decisionsDir, name))
+        if (!read.ok || !read.value) continue
+        const approved = read.value.approved === true || read.value.decision === 'approved'
+        decidePendingApproval(approvalId, approved, String(read.value.note ?? ''))
+        unlinkSync(join(decisionsDir, name))
+      } catch (error) {
+        log(`处理审批决定失败（${name}）：${error?.message}`)
+      }
     }
   }
 
@@ -475,6 +586,7 @@ export function apply(ctx, rawConfig) {
     ticking = true
     try {
       const outcome = await runner.tick()
+      drainApprovalDecisions()
       if (outcome?.dispatched) beat()
     } catch (error) {
       log(`tick 出错：${error?.stack ?? error}`)
@@ -499,6 +611,20 @@ export function apply(ctx, rawConfig) {
     }
   })
   ctx.effect(() => disposeEvents, 'xiaoxing-bridge: session/event')
+
+  // 方案 3：任务会话的工具审批 → 转告小星 → 用户点头（见 handleApprovalRequest）
+  const disposeApprovals = ctx.on('approval/request', (req, next) => {
+    try {
+      const sessionId = req?.agent?.session?.id
+      const info = sessionId ? taskSessions.get(sessionId) : undefined
+      if (!info) return next() // 不是任务会话的审批 → 交给下游（用户自己的会话照旧弹窗）
+      return handleApprovalRequest(req)
+    } catch (error) {
+      log(`处理工具审批请求出错：${error?.message}`)
+      return 'unavailable'
+    }
+  })
+  ctx.effect(() => disposeApprovals, 'xiaoxing-bridge: approval/request')
 
   tickTimer = setInterval(() => {
     tick().catch((error) => log(`tick 抛了：${error?.message}`))

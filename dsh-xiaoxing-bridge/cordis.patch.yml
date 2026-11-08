@@ -36,6 +36,9 @@
         # 和「一任务一子目录」冲突（真机实测 its cwd resolves to …\task_xxx）。
         archiveSessionOnDone: true
 
+        # 方案 3：工具审批转告的等待上限（毫秒）；超时按拒绝处理
+        toolApprovalTimeoutMs: 600000
+
         # ── 模型路由（2026-11-08 用户选 B+C）─────────────────────────
         # B：按风险自动路由（lowRiskModel / highRiskModel 是下面的别名）
         # C：任务级覆盖 —— request_help 的 model 可传别名或 `provider/model`，effort 可传 low/medium/high

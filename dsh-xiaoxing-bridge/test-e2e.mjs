@@ -376,7 +376,7 @@ try {
   })
 
   check('小星侧注册了 3 个工具', ['request_help', 'request_help_approve', 'request_help_status'].every((n) => study.tools.has(n)))
-  check('桌面侧订阅了 session/event', desktop.handlers.length === 1)
+  check('桌面侧订阅了 session/event', desktop.handlers.length >= 1) // 2026-11-08 起还有 approval/request 监听
 
   const requestHelp = study.tools.get('request_help')
   const makeTask = (title, patch = {}) =>
