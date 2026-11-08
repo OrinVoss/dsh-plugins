@@ -154,6 +154,10 @@ export function normalizeTask(raw, fallbackId = '') {
     // ── v2 字段（v1 任务没有 → 空串/低风险，调用方据此走兼容路径） ──
     protocolVersion: Number(raw.protocolVersion) || 1,
     workdir: String(raw.workdir ?? '').trim(),
+    // 2026-11-08 模型/权限可选覆盖（B+C）：normalize 必须带上，否则桥侧看不到
+    model: String(raw.model ?? '').trim(),
+    effort: String(raw.effort ?? '').trim(),
+    permission: String(raw.permission ?? '').trim(),
     risk: raw.risk === null || raw.risk === undefined ? null : String(raw.risk),
     approvalMode: raw.approvalMode === null || raw.approvalMode === undefined ? null : String(raw.approvalMode),
     policyHits: Array.isArray(raw.policyHits) ? raw.policyHits.map(String) : [],
