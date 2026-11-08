@@ -14,6 +14,18 @@ outbox\<taskId>.json ◀──写（摘要，兼容旧读法）              <ta
 小星侧插件在 `D:\桌面\编程作品\study-kit\plugins\dsh-xiaoxing-handoff\`（见那边的 README）。
 **两个插件必须配同一个 `bridgeDir` 和同一个 `workspaceRoot`。**
 
+## 模型与权限（2026-11-08）
+
+**模型**（用户选 B+C）：
+- B 按风险路由：`lowRiskModel` / `highRiskModel` → 指向 `modelPresets` 里的别名（默认 fast/best）
+- C 任务级覆盖：inbox 的 `model` 可传别名（fast/best）或 `provider/model`，`effort` 传 low/medium/high
+- 建会话后调 `sessionController.selectModel({sessionId, provider, model, reasoningEffort})`；
+  失败只记日志、退回实例默认模型（任务不受影响）
+
+**权限**（用户可随时二选一）：
+- inbox 的 `permission`：`full` = danger-full-access；`workspace` = workspace-write（危险操作请求审批）
+- 不传 → 按风险自动：低/中风险 full、高风险 workspace
+
 ## 任务会话归档（2026-11-08）
 
 程序化新建的会话没绑工作区，会落在 GUI 侧栏「**未分组**」里 —— 几条任务跑完就把用户主列表挤乱。

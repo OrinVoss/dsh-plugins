@@ -218,8 +218,14 @@ export function apply(ctx, rawConfig) {
    * L1/L2 → `taskPermissionPreset`（默认 danger-full-access，approval=never，不逐个弹批）；
    * L3    → `highRiskPermissionPreset`（默认 workspace-write，approval=ask，保留工具级审批）。
    */
-  function applyTaskPermission(agent, risk) {
-    const presetName = String(risk === 'high' ? config.highRiskPermissionPreset : config.taskPermissionPreset).trim()
+  function applyTaskPermission(agent, risk, permission = '') {
+    // 2026-11-08 用户可随时二选一：full = danger-full-access / workspace = workspace-write
+    const override = String(permission ?? '').trim()
+    const presetName = override === 'full'
+      ? String(config.taskPermissionPreset).trim()
+      : override === 'workspace'
+        ? String(config.highRiskPermissionPreset).trim()
+        : String(risk === 'high' ? config.highRiskPermissionPreset : config.taskPermissionPreset).trim()
     const presets = getService('permissionPresets')
     if (presets?.set && presetName) {
       try {
@@ -242,6 +248,60 @@ export function apply(ctx, rawConfig) {
       }
     }
     return false
+  }
+
+  /**
+   * 任务用哪个模型（2026-11-08 用户选 B+C）。
+   *
+   * B 按风险路由：`lowRiskModel` / `highRiskModel`（别名，见 `modelPresets`）；
+   * C 任务级覆盖：inbox 的 `model` 可以是别名（fast/best）或 `provider/model`，
+   *   `effort` 覆盖思考档位（low/medium/high）。
+   * 都没配就返回 null → 用实例默认模型（旧行为）。
+   */
+  function resolveModelChoice(task) {
+    const presets = config.modelPresets && typeof config.modelPresets === 'object' ? config.modelPresets : {}
+    const raw = String(task?.model ?? '').trim()
+    let choice = null
+    if (raw) {
+      const alias = presets[raw]
+      if (alias && typeof alias === 'object') choice = { ...alias }
+      else if (raw.includes('/')) {
+        const [provider, model] = raw.split('/', 2)
+        choice = { provider: provider.trim(), model: model.trim() }
+      } else choice = { model: raw }
+    } else {
+      const riskKey = task?.risk === 'high' ? 'highRiskModel' : 'lowRiskModel'
+      const aliasName = String(config[riskKey] ?? '').trim()
+      if (aliasName && presets[aliasName]) choice = { ...presets[aliasName] }
+    }
+    const effort = String(task?.effort ?? '').trim()
+    if (choice && effort) choice.reasoningEffort = effort
+    return choice
+  }
+
+  /** 把模型选择应用到新会话上（失败只记日志，任务仍用默认模型跑）。 */
+  async function applyTaskModel(sessionId, task) {
+    const choice = resolveModelChoice(task)
+    if (!choice) return false
+    const controller = ctx.sessionController
+    if (typeof controller?.selectModel !== 'function') {
+      log(`没有 sessionController.selectModel —— ${task.taskId} 用默认模型（不影响任务）`)
+      return false
+    }
+    const request = {
+      sessionId,
+      ...(choice.provider ? { provider: choice.provider } : {}),
+      ...(choice.model ? { model: choice.model } : {}),
+      ...(choice.reasoningEffort ? { reasoningEffort: choice.reasoningEffort } : {}),
+    }
+    try {
+      await controller.selectModel(request)
+      log(`任务模型 → ${request.provider ?? '（实例默认 provider）'}/${request.model ?? '（实例默认）'}${request.reasoningEffort ? ` effort=${request.reasoningEffort}` : ''}`)
+      return true
+    } catch (error) {
+      log(`设置任务模型失败（${task.taskId}）：${error?.message} —— 用默认模型继续`)
+      return false
+    }
   }
 
   /**
@@ -280,7 +340,8 @@ export function apply(ctx, rawConfig) {
       throw new Error('sessionController 既没有 create 也没有 createSession —— DSH 接口变了')
     }
     applySessionTitle(agent, task.taskId)
-    applyTaskPermission(agent, task.risk)
+    applyTaskPermission(agent, task.risk, task.permission)
+    await applyTaskModel(sessionId, task)
     log(`为 ${task.taskId} 新建会话 ${sessionId}（cwd=${workdir}，agentPreset=${agentPreset || '（实例默认）'}）`)
     return {
       sessionId,

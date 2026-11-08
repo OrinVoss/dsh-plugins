@@ -111,6 +111,7 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
   const agents = new Map()
   const workspaceSessions = []   // attachSession 记录（历史：归组方案已弃用）
   const archivedSessions = []    // archiveSession 记录（2026-11-08 终态归档）
+  const selectedModels = []       // selectModel 记录（2026-11-08 模型路由）
   const workspaces = []
   let workspaceCounter = 0
   let counter = 0
@@ -181,6 +182,9 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
         const agent = agents.get(sessionId) ?? makeAgent(sessionId)
         return { agent }
       },
+      async selectModel(request) {
+        selectedModels.push(request)
+      },
     },
     sessions: {
       async flush(session) {
@@ -226,7 +230,7 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
     for (const handler of handlers) handler({ id: sessionId }, event)
   }
 
-  return { ctx, tools, disposers, handlers, injected, created, titles, presets, flushes, agents, workspaceSessions, archivedSessions, workspaces, emit }
+  return { ctx, tools, disposers, handlers, injected, created, titles, presets, flushes, agents, workspaceSessions, archivedSessions, selectedModels, workspaces, emit }
 }
 
 function disposeAll(env) {
@@ -358,6 +362,12 @@ try {
     taskPermissionPreset: 'danger-full-access',
     highRiskPermissionPreset: 'workspace-write',
     archiveSessionOnDone: true,
+    modelPresets: {
+      fast: { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'low' },
+      best: { provider: 'opencode-go', model: 'deepseek-v4.1-flash', reasoningEffort: 'high' },
+    },
+    lowRiskModel: 'fast',
+    highRiskModel: 'best',
     pollIntervalMs: 40,
     throttleMs: 0,
     requireApproval: true,
@@ -448,6 +458,8 @@ try {
   desktop.emit(session1, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   await until(() => readJson(join(taskDir1, 'status.json'))?.status === 'done')
   check('★ status.json 终态 done', readJson(join(taskDir1, 'status.json'))?.status === 'done')
+  check('★ 低风险任务按风险路由选模型（fast）',
+    desktop.selectedModels.length >= 1 && desktop.selectedModels.every((row) => row.model === 'deepseek-v4.1-flash' && row.reasoningEffort === 'low'))
   check('★ 任务终态会话自动归档（不再进「未分组」）',
     await until(() => desktop.archivedSessions.length >= 1, { timeoutMs: 3000 }))
   check('★ 结果.md 正文不截断（头尾都在）', readText(join(taskDir1, '结果.md')).includes('三章 + 20 道自测题') && readText(join(taskDir1, '结果.md')).includes('结尾-END'))
