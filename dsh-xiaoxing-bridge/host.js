@@ -633,11 +633,14 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => disposeEvents, 'xiaoxing-bridge: session/event')
 
   // 方案 3：任务会话的工具审批 → 转告小星 → 用户点头（见 handleApprovalRequest）
+  // ⚠️ 2026-11-08 真机：GUI 客户端是应答者，会先接走审批；插件级 + agent 级两处都挂，
+  //    谁的顺序靠前谁先答（waterfall 返回结果即短路）。
   const disposeApprovals = ctx.on('approval/request', (req, next) => {
     try {
       const sessionId = req?.agent?.session?.id
       const info = sessionId ? taskSessions.get(sessionId) : undefined
       if (!info) return next() // 不是任务会话的审批 → 交给下游（用户自己的会话照旧弹窗）
+      log(`收到任务审批请求：${req?.toolName ?? '?'}（task=${info.taskId}, session=${sessionId}）`)
       return handleApprovalRequest(req)
     } catch (error) {
       log(`处理工具审批请求出错：${error?.message}`)
