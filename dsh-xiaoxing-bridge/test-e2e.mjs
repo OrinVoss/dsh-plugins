@@ -135,6 +135,14 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
       },
     },
     sessionController: {
+      // 真机形状（2026-11-08 实测）：create({cwd, agentPreset}) → {sessionId}，再 resolveAgent 拿 agent。
+      async create(request) {
+        const sessionId = `${sessionPrefix}-task-${++counter}`
+        created.push({ request, sessionId })
+        makeAgent(sessionId)
+        return { sessionId, agentPreset: request.agentPreset }
+      },
+      // 兜底路径也留着（host.js 在只有 createSession 的假 ctx 上仍能跑）
       async createSession(request) {
         const sessionId = `${sessionPrefix}-task-${++counter}`
         created.push({ request, sessionId })

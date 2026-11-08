@@ -4,7 +4,7 @@
  * ## 它做什么（协议 v2）
  *
  * 每 3 秒扫一次共享 `inbox/`：发现**已批准**的新任务，就为它**新建一个独立 DSH 会话**
- * （`createSession({ cwd: <workspaceRoot>/<taskId>, agentPreset })`，标题 `handoff-<taskId>`），
+ * （`create({ cwd: <workspaceRoot>/<taskId>, agentPreset })` → `resolveAgent`，标题 `handoff-<taskId>`），
  * 把任务当成一条用户消息投进去；同时把这个任务的进度/状态/结果分别写进
  * `任务目录/progress.jsonl`、`status.json`、`结果.md`，outbox 只留摘要（兼容旧读法）。
  *
@@ -16,9 +16,10 @@
  * 「另一个进程新建会话并叫醒它」只能靠宿主服务：
  *
  * ```js
- * const created = await ctx.sessionController.createSession({ cwd, agentPreset })
- * created.agent.followup(createUserMessage({ content, source: { kind: 'handoff' } }))
- * await ctx.sessions.flush(created.agent.session)
+ * const { sessionId } = await ctx.sessionController.create({ cwd, agentPreset })
+ * const { agent } = await ctx.sessionController.resolveAgent(sessionId)
+ * agent.followup(createUserMessage({ content, source: { kind: 'handoff' } }))
+ * await ctx.sessions.flush(agent.session)
  * ```
  *
  * 抄的是手机通道 / 看门狗的写法（`catch` 里的失败一律只记日志，
@@ -253,11 +254,31 @@ export function apply(ctx, rawConfig) {
     const createRequest = { cwd: workdir }
     const agentPreset = String(config.agentPreset ?? '').trim()
     if (agentPreset) createRequest.agentPreset = agentPreset
-    const created = await ctx.sessionController.createSession(createRequest)
-    const agent = created?.agent
-    if (!agent) throw new Error('createSession 没返回 agent')
-    const sessionId = agentSessionIdOf(agent)
-    if (!sessionId) throw new Error('createSession 返回的会话没有 id')
+
+    // ⚠️ 2026-11-08 真机踩坑（交付后的第一次重启验收）：`ctx.sessionController` 是
+    //    `SessionController` 服务，**没有 createSession**（那个方法在内部的
+    //    `ApiSessionAgentController` 上，插件拿不到）。插件可见的是 Remote 方法
+    //    `create({ cwd, agentPreset })` → `{ sessionId }`，然后 `resolveAgent(sessionId)` 拿 agent。
+    //    保留 createSession 兜底：离线 e2e 的假 ctx / 未来版本若换回旧形状都能跑。
+    const controller = ctx.sessionController
+    let sessionId = ''
+    let agent = null
+    if (typeof controller.create === 'function') {
+      const created = await controller.create(createRequest)
+      sessionId = String(created?.sessionId ?? '')
+      if (!sessionId) throw new Error('sessionController.create 没返回 sessionId')
+      const resolved = await controller.resolveAgent(sessionId)
+      agent = resolved?.agent ?? null
+      if (!agent) throw new Error(`create 之后 resolveAgent 没给出 agent（${sessionId}）`)
+    } else if (typeof controller.createSession === 'function') {
+      const created = await controller.createSession(createRequest)
+      agent = created?.agent ?? null
+      if (!agent) throw new Error('createSession 没返回 agent')
+      sessionId = agentSessionIdOf(agent)
+      if (!sessionId) throw new Error('createSession 返回的会话没有 id')
+    } else {
+      throw new Error('sessionController 既没有 create 也没有 createSession —— DSH 接口变了')
+    }
     applySessionTitle(agent, task.taskId)
     applyTaskPermission(agent, task.risk)
     log(`为 ${task.taskId} 新建会话 ${sessionId}（cwd=${workdir}，agentPreset=${agentPreset || '（实例默认）'}）`)
