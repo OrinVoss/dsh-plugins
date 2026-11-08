@@ -345,6 +345,25 @@ export function apply(ctx, rawConfig) {
     applyTaskPermission(agent, task.risk, task.permission)
     await applyTaskModel(sessionId, task)
     taskSessions.set(sessionId, { taskId: task.taskId, workdir })
+    // 方案 3 真机修正（2026-11-08）：approval/request 是**按 agent 作用域**路由的 waterfall，
+    // 插件级 ctx.on 收不到；必须挂在 agent.ctx 上。
+    try {
+      if (agent?.ctx?.on) {
+        const disposeApproval = agent.ctx.on('approval/request', (req, next) => {
+          try {
+            return handleApprovalRequest(req)
+          } catch (error) {
+            log(`处理工具审批请求出错：${error?.message}`)
+            return 'unavailable'
+          }
+        })
+        taskApprovalDisposers.set(sessionId, disposeApproval)
+      } else {
+        log(`agent 没有 ctx.on —— ${task.taskId} 的审批不会被转告（退回弹窗行为）`)
+      }
+    } catch (error) {
+      log(`挂审批监听失败（${task.taskId}）：${error?.message}`)
+    }
     log(`为 ${task.taskId} 新建会话 ${sessionId}（cwd=${workdir}，agentPreset=${agentPreset || '（实例默认）'}）`)
     return {
       sessionId,
@@ -402,6 +421,7 @@ export function apply(ctx, rawConfig) {
   //   ④ tick 扫到决定 → resolve('allowed-once' | 'rejected')
   // 超时（默认 10 分钟）按拒绝处理，避免任务永远挂着。
   const taskSessions = new Map() // sessionId → { taskId, workdir }
+  const taskApprovalDisposers = new Map() // sessionId → dispose
   const pendingApprovals = new Map() // approvalId → { resolve, taskId, workdir, timer }
   let approvalSeq = 0
   const decisionsDir = join(dirs.root, 'decisions')
