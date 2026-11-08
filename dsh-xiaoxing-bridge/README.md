@@ -14,6 +14,19 @@ outbox\<taskId>.json ◀──写（摘要，兼容旧读法）              <ta
 小星侧插件在 `D:\桌面\编程作品\study-kit\plugins\dsh-xiaoxing-handoff\`（见那边的 README）。
 **两个插件必须配同一个 `bridgeDir` 和同一个 `workspaceRoot`。**
 
+## 任务会话归组（2026-11-08）
+
+程序化新建的会话如果没有绑定工作区，会落在 GUI 侧栏的「**未分组**」里 —— 几条任务跑完就把用户主列表挤乱。
+用户拍的方案：**放进专用分组「跨实例任务」**。
+
+实现：`sessionGroupWorkspace`（默认 `D:\桌面\自主工作空间`）配了目录后，桥在新建任务会话之后：
+
+1. `workspaceRegistry.list()` 找这个目录对应的工作区；没有就 `workspaceRegistry.create(path)` 建一个
+2. `workspaceRegistry.get(id).attachSession(sessionId)` 把任务会话挂进去
+
+失败只记日志、不影响任务（分组是体验问题，不是投递正确性）。
+`sessionGroupWorkspace: ''` 可关掉归组，会话就回到「未分组」。
+
 ## 一任务一会话怎么工作
 
 ```

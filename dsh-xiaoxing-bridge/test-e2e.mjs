@@ -109,6 +109,9 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
   const presets = []    // permissionPresets.set 记录
   const flushes = []
   const agents = new Map()
+  const workspaceSessions = []   // attachSession 记录（2026-11-08 归组）
+  const workspaces = []
+  let workspaceCounter = 0
   let counter = 0
 
   function makeAgent(sessionId) {
@@ -132,6 +135,27 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
       register(definition) {
         tools.set(definition.name, definition)
         return () => tools.delete(definition.name)
+      },
+    },
+    // 2026-11-08：任务会话归组用的工作区服务（真机 API：list / create(path) / get(id).attachSession）
+    workspaceRegistry: {
+      list() {
+        return workspaces.map((row) => ({ ...row }))
+      },
+      create(path) {
+        const row = { id: `ws-${++workspaceCounter}`, path }
+        workspaces.push(row)
+        return row
+      },
+      get(id) {
+        const row = workspaces.find((item) => item.id === id)
+        if (!row) return undefined
+        return {
+          ...row,
+          async attachSession(sessionId) {
+            workspaceSessions.push({ workspaceId: id, path: row.path, sessionId })
+          },
+        }
       },
     },
     sessionController: {
@@ -198,7 +222,7 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
     for (const handler of handlers) handler({ id: sessionId }, event)
   }
 
-  return { ctx, tools, disposers, handlers, injected, created, titles, presets, flushes, agents, emit }
+  return { ctx, tools, disposers, handlers, injected, created, titles, presets, flushes, agents, workspaceSessions, workspaces, emit }
 }
 
 function disposeAll(env) {
@@ -329,6 +353,7 @@ try {
     agentPreset: 'standard',
     taskPermissionPreset: 'danger-full-access',
     highRiskPermissionPreset: 'workspace-write',
+    sessionGroupWorkspace: workspace,
     pollIntervalMs: 40,
     throttleMs: 0,
     requireApproval: true,
@@ -382,6 +407,8 @@ try {
   check('★ 新会话标题是 handoff-<taskId>', desktop.titles.length === 2 && desktop.titles.every((row) => /^handoff-task_/.test(row.title)))
   check('★ 新会话权限 preset 显式设了（L1/L2 = danger-full-access）',
     desktop.presets.length === 2 && desktop.presets.every((row) => row.preset === 'danger-full-access'))
+  check('★ 任务会话归入专用工作区（不再进「未分组」）',
+    desktop.workspaceSessions.length === 2 && desktop.workspaceSessions.every((row) => row.path === workspace))
 
   // 投进会话的正文：带 taskId、工作目录、source.kind=handoff
   const firstCreated = desktop.created[0]

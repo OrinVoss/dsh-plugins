@@ -30,6 +30,10 @@
         # **必须和小星侧配的 workspaceRoot 是同一个**，否则两边算出的目录不是同一个。
         workspaceRoot: 'D:\桌面\自主工作空间'
 
+        # 任务会话归组（2026-11-08 用户决定）：任务会话 attach 到这个目录对应的工作区，
+        # GUI 侧栏里显示为「跨实例任务」分组，而不是挤在「未分组」里。空 = 不归组。
+        sessionGroupWorkspace: 'D:\桌面\自主工作空间'
+
         # 同时最多跑几个任务会话（默认 2）。多出来的保持 queued，不报错。
         maxConcurrentTasks: 2
 
