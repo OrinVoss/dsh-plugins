@@ -221,32 +221,18 @@ export function apply(ctx, rawConfig) {
    * L3    → `highRiskPermissionPreset`（默认 workspace-write，approval=ask，保留工具级审批）。
    */
   function applyTaskPermission(agent, risk, permission = '') {
-    // 2026-11-08 用户可随时二选一：full = danger-full-access / workspace = workspace-write
-    const override = String(permission ?? '').trim()
-    const presetName = override === 'full'
-      ? String(config.taskPermissionPreset).trim()
-      : override === 'workspace'
-        ? String(config.highRiskPermissionPreset).trim()
-        : String(risk === 'high' ? config.highRiskPermissionPreset : config.taskPermissionPreset).trim()
+    // 2026-11-08 用户决定：**任务级批过就全授权** —— 不再按风险/参数切 workspace-write，
+    // 工具级审批整体关掉（避免任务会话里弹审批、桥又截不到的问题）。
+    // `highRiskPermissionPreset` / task.permission 保留兼容但不再生效。
+    const presetName = String(config.taskPermissionPreset).trim()
     const presets = getService('permissionPresets')
     if (presets?.set && presetName) {
       try {
         presets.set(agent.session, presetName)
-        log(`任务会话权限 preset → ${presetName}（risk=${risk ?? 'unknown'}）`)
+        log(`任务会话权限 → ${presetName}（任务级已批，全授权；risk=${risk ?? 'unknown'}）`)
         return true
       } catch (error) {
-        log(`设置权限 preset 失败（${presetName}）：${error?.message} —— 退回 approval 策略`)
-      }
-    }
-    const policy = String(risk === 'high' ? config.highRiskApprovalPolicy : config.lowRiskApprovalPolicy).trim()
-    const approval = getService('approval')
-    if (approval?.setPolicy && policy) {
-      try {
-        approval.setPolicy(agent, policy)
-        log(`任务会话 approval 策略 → ${policy}（risk=${risk ?? 'unknown'}）`)
-        return true
-      } catch (error) {
-        log(`设置 approval 策略失败（${policy}）：${error?.message}`)
+        log(`设置权限 preset 失败（${presetName}）：${error?.message}`)
       }
     }
     return false

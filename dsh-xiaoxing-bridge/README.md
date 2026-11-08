@@ -22,9 +22,10 @@ outbox\<taskId>.json ◀──写（摘要，兼容旧读法）              <ta
 - 建会话后调 `sessionController.selectModel({sessionId, provider, model, reasoningEffort})`；
   失败只记日志、退回实例默认模型（任务不受影响）
 
-**权限**（用户可随时二选一）：
-- inbox 的 `permission`：`full` = danger-full-access；`workspace` = workspace-write（危险操作请求审批）
-- 不传 → 按风险自动：低/中风险 full、高风险 workspace
+**权限**（2026-11-08 用户决定：**任务级批过就全授权**）：
+- 所有任务会话统一 `danger-full-access`，**工具级审批整体关闭**（不再按风险/`permission` 切 workspace-write）
+- 理由：任务会话里的审批弹窗在 GUI 客户端，桥截不到（真机验证）；权限把关放在**任务级审批**（L1/L2/L3）
+- inbox 的 `permission` / `highRiskPermissionPreset` 保留兼容，但不再生效
 
 ## 任务会话归档（2026-11-08）
 

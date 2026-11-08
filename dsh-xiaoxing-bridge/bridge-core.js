@@ -265,22 +265,13 @@ export function composeTaskMessage(task, { workdir = '' } = {}) {
     `- 这一轮结束即视为交付（任务编号 ${task.taskId}）。`,
     '',
   )
-  // 2026-11-08 方案 3：模型可以**主动申请**提权，桥会转告用户审批（不再一律禁止）
-  const perm = String(task.permission ?? '').trim()
-  if (perm === 'workspace') {
-    lines.push(
-      '',
-      '⚠️ **本任务权限是「只写工作目录」（workspace-write）**：写工作目录之外、或执行需要更高权限的操作会被沙箱拒绝。',
-      '需要越界时，**主动申请**：在该工具调用里显式传 `sandbox_permissions: "danger-full-access"`。',
-      '系统会把审批请求转告用户；**用户批准前不要重试、不要假装成功**，在正文里说清楚要做什么、为什么需要。',
-    )
-  } else {
-    lines.push(
-      '',
-      '⚠️ **本任务已是完全权限（danger-full-access）**：不需要给工具传 `sandbox_permissions`，直接干。',
-      '真的被拒了，就在正文里说清楚"哪一步被拒了"，不要绕。',
-    )
-  }
+  // 2026-11-08 用户决定：任务级批过就全授权 —— 模型不需要也不应该申请提权
+  lines.push(
+    '',
+    '⚠️ **本任务已获批准、拥有完全权限（danger-full-access）**：',
+    '- 不需要给工具传 `sandbox_permissions`，直接干。',
+    '- 真的被环境拒绝，就在正文里说清楚"哪一步被拒了"，不要绕。',
+  )
   return lines.join('\n')
 }
 
