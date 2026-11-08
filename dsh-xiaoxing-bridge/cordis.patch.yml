@@ -1,16 +1,20 @@
 # dsh-xiaoxing-bridge 的加载行。
 #
-# ⚠️ 这个包是**编程助手那一侧的宿主逻辑**：每 3 秒扫共享 inbox，
-#    发现"已批准"的新任务就用 sessionController 投进目标会话，
-#    再把会话进度/最终答复写进 outbox。
+# ⚠️ 这个包是**编程助手那一侧的宿主逻辑**（协议 v2）：
+#    每 3 秒扫共享 inbox，发现"已批准"的新任务就**为它新开一个独立 DSH 会话**
+#    （cwd = 任务目录、标题 handoff-<taskId>、显式 agentPreset + 权限 preset），
+#    进度/状态/结果写进任务目录（progress.jsonl / status.json / 结果.md），outbox 只留摘要。
 #
 # ⚠️ 它**不会**自己重启任何实例。装好后要用户手动重启 desktop 实例才生效
 #    （宿主半边不随客户端热更；重启会把用户从当前会话踢下去，所以要他自己决定时机）。
 #
 # ⚠️ peerDependencies 里别钉死 DSH 版本，版本范围看 package.json 的 `engines.dsh`。
 #
-# ⚠️ 一次只跑一条：同一会话并发两条任务，正文会缠在一起，"最终答复"也分不清是谁的。
-#    排在后面的保持 queued，等前一条 turn/end。
+# ⚠️ 并发上限默认 2：同时最多跑 2 个任务会话，第 3 个保持 queued（不报错）。
+#    用户自己的会话完全不参与 —— 这就是需求书 #50 的"一任务一会话"。
+#
+# ⚠️ 回滚：`sessionPerTask: false` → 退回旧行为（固定 sessionId、单任务串行、只写 outbox），
+#    代码路径就是原来的 createRunner，秒级可回滚（改完重启 desktop 实例）。
 - insert:
     - id: xiaoxing-bridge
       name: 'dsh-xiaoxing-bridge'
@@ -18,15 +22,43 @@
         # 两个实例共用的总线目录（**必须和小星侧插件配成同一个**）
         bridgeDir: 'D:\桌面\自主工作空间\_bridge'
 
-        # 投给哪个会话。这个 id 是用户正在用的编程助手会话（工作区 D:\桌面\自主工作空间），
-        # 不是"新建一个会话" —— 任务会出现在他的历史里，他能看到、也能插话。
+        # ── 协议 v2：一任务一会话 + 一任务一工作目录 ──────────────
+        # true = 每个任务新开独立会话（默认）；false = 旧行为（固定会话、串行，回滚用）
+        sessionPerTask: true
+
+        # 任务目录父目录：任务目录 = <workspaceRoot>\<taskId>。
+        # **必须和小星侧配的 workspaceRoot 是同一个**，否则两边算出的目录不是同一个。
+        workspaceRoot: 'D:\桌面\自主工作空间'
+
+        # 同时最多跑几个任务会话（默认 2）。多出来的保持 queued，不报错。
+        maxConcurrentTasks: 2
+
+        # 新会话的 **agent preset**（工具面）。桌面实例默认 = standard（读 asar 核实，2026-11-08）。
+        # 显式写出来，避免"实例默认改了、任务会话悄悄换了套工具"。
+        agentPreset: 'standard'
+
+        # 新会话的 **权限 preset**（沙箱+审批一起设，需求书 §3.4 要求显式传）：
+        #   · L1/L2 任务：danger-full-access（approval=never）—— 任务级审批已做过，工具级不再逐个弹批；
+        #   · L3 高风险任务：workspace-write（approval=ask）—— **保留工具级审批（双保险）**。
+        taskPermissionPreset: 'danger-full-access'
+        highRiskPermissionPreset: 'workspace-write'
+
+        # 权限 preset 服务不可用时的兜底：只设 approval 策略（'never' / 'ask' / 空 = 不动）
+        lowRiskApprovalPolicy: 'never'
+        highRiskApprovalPolicy: ''
+
+        # 会话标题前缀：标题 = <prefix><taskId>（GUI 里好找）
+        sessionTitlePrefix: 'handoff-'
+
+        # ── v1 兜底（sessionPerTask: false 时才用） ────────────────
+        # 用户正在用的编程助手会话。旧模式下任务直接投进这个会话。
         sessionId: 'session-331d9500-d50b-489c-8fec-e367cd210377'
 
         # 扫 inbox 的间隔（规格：3 秒）
         pollIntervalMs: 3000
 
-        # outbox 写盘节流（规格：最多每 3 秒一次）。
-        # 工具调用一串串来，不节流就是把磁盘当日志写，还会让对面每 3 秒看到"变化"。
+        # outbox / status.json 写盘节流（规格：最多每 3 秒一次）。
+        # progress.jsonl 是 append-only，**不节流**（实时进度的证据来源）。
         # 状态跃迁（queued→running→done/failed）不受这个限制。
         throttleMs: 3000
 
@@ -34,11 +66,14 @@
         # **别关** —— 关了等于"小星想发什么就发什么"，审批这一步就名存实亡。
         requireApproval: true
 
-        # 回传正文上限（字符）。超了截断，小星那边会看到"原文多少字"。
+        # outbox 摘要上限（字符）。`结果.md` 正文**不截断**，这里只影响兼容读法的摘要。
         maxResultChars: 8000
 
-        # 一条任务卡多久算超时，标 failed 让队列继续走（0 = 不判）
+        # 一条任务卡多久算超时，标 failed 让并发位继续走（0 = 不判）
         staleActiveMs: 1800000
+
+        # 建会话/投递失败重试几次（刚重启时服务可能还没就绪）
+        maxDispatchAttempts: 3
 
         # 日志 / 心跳 / 停开关
         logFile: 'C:\Users\17040\.dsh\logs\handoff-bridge.log'

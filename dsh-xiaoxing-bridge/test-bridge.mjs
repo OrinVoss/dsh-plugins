@@ -16,24 +16,38 @@
  *   · 不串行   → 两条任务的正文缠在一起，最后一段正文到底是谁的都说不清
  */
 
-import { mkdtempSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import {
+  agentSessionIdOf,
+  appendProgressEvent,
   approvalState,
   assistantTextOf,
+  composeHandoffTitle,
   composeTaskMessage,
   createOutbox,
   createRunner,
+  createTaskRunner,
   ensureDirs,
+  isPathInside,
+  listArtifacts,
+  normalizeForCompare,
   normalizeTask,
   pathsOf,
   progressLine,
+  PROTOCOL_VERSION,
   readJsonFile,
+  readTextIfExists,
+  resolveTaskWorkdir,
   scanInbox,
+  TASK_FILES,
+  taskDirOf,
   truncateText,
   writeJsonAtomic,
+  writeResultMd,
+  writeStatusSnapshot,
 } from './bridge-core.js'
 
 let passed = 0
@@ -425,6 +439,195 @@ process.stdout.write('── 失败、孤儿、错会话、错回合、超时\n'
     check('缺 sessionId → 构造时就抛', threw)
   } finally {
     bridge.cleanup()
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 协议 v2：工作目录 / 进度文件 / 一任务一会话运行器
+// ═══════════════════════════════════════════════════════════════════
+process.stdout.write('── 协议 v2：工作目录与任务目录文件\n')
+
+{
+  const root = mkdtempSync(join(tmpdir(), 'bridge-v2-'))
+  const workspace = join(root, 'workspace')
+  try {
+    check('协议版本是 2（与 handoff 侧一致）', PROTOCOL_VERSION === 2)
+    check('TASK_FILES 四个协议文件名与 handoff 侧一致',
+      TASK_FILES.task === '任务.md' && TASK_FILES.progress === 'progress.jsonl' &&
+      TASK_FILES.status === 'status.json' && TASK_FILES.result === '结果.md')
+
+    const dirs = pathsOf(join(root, '_bridge'))
+    ensureDirs(dirs)
+    check('总线目录含 state/（桥自己的孤儿恢复状态）', existsSync(dirs.stateDir))
+
+    check('isPathInside：按路径段比较（task_10 不在 task_1 里）',
+      !isPathInside(join(workspace, 'task_10'), join(workspace, 'task_1')))
+    check('isPathInside：子文件算在内', isPathInside(join(workspace, 'task_a', 'x.html'), join(workspace, 'task_a')))
+    const expected = taskDirOf(workspace, 'task_a')
+    check('taskDirOf：拼出 <root>/<taskId>', normalizeForCompare(expected) === normalizeForCompare(join(workspace, 'task_a')))
+    check('taskDirOf：非法 taskId 拒绝', taskDirOf(workspace, '../../evil') === '')
+    check('resolveTaskWorkdir：workdir 越界不认（不能让会话开到别处）',
+      resolveTaskWorkdir({ taskId: 'task_a', workdir: 'C:\\Windows' }, workspace) === '')
+    check('resolveTaskWorkdir：规范 workdir 认',
+      resolveTaskWorkdir({ taskId: 'task_a', workdir: expected }, workspace) === expected)
+    check('resolveTaskWorkdir：旧任务（无 workdir）回退规范位置',
+      resolveTaskWorkdir({ taskId: 'task_a' }, workspace) === expected)
+
+    // 交付物清单
+    mkdirSync(join(expected, 'sub'), { recursive: true })
+    writeFileSync(join(expected, 'index.html'), '<html>', 'utf8')
+    writeFileSync(join(expected, 'sub', 'a.png'), 'png', 'utf8')
+    for (const name of Object.values(TASK_FILES)) writeFileSync(join(expected, name), 'x', 'utf8')
+    // 交付物测试用的占位文件；进度文件要重置成空，后面才按真实 append 行为测
+    writeFileSync(join(expected, TASK_FILES.progress), '', 'utf8')
+    const artifacts = listArtifacts(expected)
+    check('交付物列出递归文件', artifacts.includes('index.html') && artifacts.includes('sub/a.png'))
+    check('四个协议文件不算交付物', !Object.values(TASK_FILES).some((name) => artifacts.includes(name)))
+
+    // 进度 / 状态 / 结果落盘
+    appendProgressEvent(expected, { type: 'tool/call', tool: 'write', text: '正在写 a.html' })
+    appendProgressEvent(expected, { type: 'done', text: '完成' })
+    check('appendProgressEvent 追加两行（只增不改）', countLines(join(expected, TASK_FILES.progress)) === 2)
+    check('进度事件是合法 JSON 行', JSON.parse(readFileSync(join(expected, TASK_FILES.progress), 'utf8').split('\n')[0]).type === 'tool/call')
+    check('writeStatusSnapshot 覆盖写状态快照',
+      writeStatusSnapshot(expected, { taskId: 'task_a', status: 'done' }) &&
+      JSON.parse(readFileSync(join(expected, TASK_FILES.status), 'utf8')).status === 'done')
+    const longText = `结论\n${'x'.repeat(9000)}`
+    writeResultMd(expected, longText)
+    check('writeResultMd 正文不截断', readTextIfExists(join(expected, TASK_FILES.result)) === longText)
+
+    check('会话标题 = handoff-<taskId>', composeHandoffTitle('task_a') === 'handoff-task_a')
+    check('agentSessionIdOf 从 session.header.id 取', agentSessionIdOf({ session: { header: { id: 'session-x' } } }) === 'session-x')
+    check('agentSessionIdOf 老对象从 session.id 取', agentSessionIdOf({ session: { id: 'session-y' } }) === 'session-y')
+
+    // v2 inbox 字段宽松兼容 + outbox meta
+    const v2task = normalizeTask({ taskId: 'task_v2', title: 't', protocolVersion: 2, workdir: expected, risk: 'high' })
+    check('normalizeTask 读 v2 字段', v2task.protocolVersion === 2 && v2task.workdir === expected && v2task.risk === 'high')
+    const v1task = normalizeTask({ taskId: 'task_v1', title: 't' })
+    check('normalizeTask 对旧任务给默认值（v1 兼容）', v1task.protocolVersion === 1 && v1task.workdir === '')
+    const plainOutbox = createOutbox('task_a', 1)
+    check('createOutbox 默认仍是 v1 的 8 字段形状',
+      JSON.stringify(Object.keys(plainOutbox)) === JSON.stringify(['taskId', 'status', 'updatedAt', 'steps', 'lastTool', 'progressText', 'result', 'error']))
+    const v2Outbox = createOutbox('task_a', 1, { workdir: expected })
+    check('createOutbox(meta) 追加协议版本/workdir/交付物数',
+      v2Outbox.protocolVersion === 2 && v2Outbox.workdir === expected && v2Outbox.artifactsCount === 0)
+
+    const messageV2 = composeTaskMessage(v2task, { workdir: expected })
+    check('v2 投递正文带工作目录约束', messageV2.includes(`工作目录：${expected}`) && messageV2.includes('不要写到这个目录之外'))
+    check('v1 投递正文不带工作目录段（旧行为不变）', !composeTaskMessage(v1task).includes('工作目录：'))
+  } finally {
+    removeTree(root)
+  }
+}
+
+function countLines(file) {
+  try {
+    return readFileSync(file, 'utf8').split('\n').filter((line) => line.trim()).length
+  } catch {
+    return 0
+  }
+}
+
+process.stdout.write('── v2 运行器：并发池 / 终态落盘 / 孤儿恢复 / 撤销\n')
+
+{
+  const root = mkdtempSync(join(tmpdir(), 'bridge-runner-'))
+  const dirs = pathsOf(join(root, '_bridge'))
+  ensureDirs(dirs)
+  const workspace = join(root, 'workspace')
+  try {
+    // 三条已批准任务 + 两条中风险任务
+    const mkTask = (taskId) => {
+      const task = taskOf(taskId, { workdir: join(workspace, taskId), protocolVersion: 2, risk: 'low', approvalMode: 'auto' })
+      writeInbox(dirs, task)
+      mkdirSync(join(workspace, taskId), { recursive: true })
+      approve(dirs, taskId)
+      return task
+    }
+    mkTask('task_r1'); mkTask('task_r2'); mkTask('task_r3')
+
+    const clock = { t: 1000 }
+    const created = []
+    const cancelled = []
+    const runner = createTaskRunner({
+      dirs,
+      workspaceRoot: workspace,
+      maxConcurrentTasks: 2,
+      throttleMs: 0,
+      now: () => clock.t,
+      log: () => {},
+      dispatchTask: async (task, workdir) => {
+        const sessionId = `session-${task.taskId}`
+        created.push({ taskId: task.taskId, workdir, sessionId })
+        return {
+          sessionId,
+          followup: () => {},
+          flush: async () => {},
+          cancel: () => cancelled.push(task.taskId),
+        }
+      },
+    })
+
+    check('createTaskRunner：缺 workspaceRoot 构造时就抛',
+      (() => { try { createTaskRunner({ dirs, dispatchTask: async () => ({}) }); return false } catch { return true } })())
+
+    await runner.tick()
+    check('并发池：同时只开 2 个会话（maxConcurrentTasks=2）', created.length === 2 && runner.status().activeTasks.length === 2)
+    check('第 3 条任务落 queued（不是报错）', JSON.parse(readFileSync(join(dirs.outboxDir, 'task_r3.json'), 'utf8')).status === 'queued')
+    check('第 3 条任务 status.json 是 queued', readJsonFile(join(workspace, 'task_r3', TASK_FILES.status))?.value?.status === 'queued')
+    check('已开工任务 status.json = running', readJsonFile(join(workspace, created[0].taskId, TASK_FILES.status))?.value?.status === 'running')
+    check('开工任务的 cwd 是各自任务目录', created[0].workdir === join(workspace, created[0].taskId))
+    check('progress.jsonl 有 session_created 与 task_start',
+      readTextIfExists(join(workspace, created[0].taskId, TASK_FILES.progress))?.includes('"session_created"'))
+
+    // 事件流：认领回合 → 工具 → 正文 → 结束
+    const session1 = created[0].sessionId
+    const taskId1 = created[0].taskId
+    clock.t = 2000
+    runner.onEvent(session1, ev('turn/start', { turn: 1 }))
+    runner.onEvent(session1, ev('tool/call', { turn: 1, name: 'write', arguments: { file_path: 'index.html' } }))
+    const longResult = `完成\n${'正文'.repeat(4000)}\nEND`
+    runner.onEvent(session1, ev('assistant/message', { turn: 1, message: { content: [{ type: 'text', text: longResult }] } }))
+    clock.t = 3000
+    const snapshot = runner.onEvent(session1, ev('turn/end', { turn: 1, reason: { kind: 'completed' } }))
+    check('回合结束 → 结算出快照', Boolean(snapshot) && snapshot.status === 'done')
+    check('★ 结果.md 落盘且不截断', readTextIfExists(join(workspace, taskId1, TASK_FILES.result)) === longResult)
+    const status1 = readJsonFile(join(workspace, taskId1, TASK_FILES.status))?.value
+    check('★ status.json 终态 done + steps', status1?.status === 'done' && status1?.steps === 1)
+    const outbox1 = readJsonFile(join(dirs.outboxDir, `${taskId1}.json`))?.value
+    check('outbox 终态 done（摘要）且带 protocolVersion=2', outbox1?.status === 'done' && outbox1?.protocolVersion === 2)
+    check('结算后让出并发位（activeTasks 少一个）', runner.status().activeTasks.length === 1)
+
+    await runner.tick()
+    check('★ 有空位后第 3 条自动接手', created.length === 3 && created[2].taskId === 'task_r3')
+
+    // 撤销：approvals 改 rejected → tick 时 cancel + failed(user_cancel)
+    writeJsonAtomic(join(dirs.approvalsDir, 'task_r2.json'), { taskId: 'task_r2', state: 'rejected', requestedAt: 'x' })
+    clock.t = 4000
+    await runner.tick()
+    check('★ 撤销 → 调用 cancel', cancelled.includes('task_r2'))
+    const statusR2 = readJsonFile(join(workspace, 'task_r2', TASK_FILES.status))?.value
+    check('★ 撤销 → status.json failed(user_cancel)', statusR2?.status === 'failed' && String(statusR2?.error).includes('user_cancel'))
+
+    // 孤儿恢复：另一份 runner 启动时把 running 标 failed(bridge_restart)
+    writeStatusSnapshot(join(workspace, 'task_r3'), {
+      taskId: 'task_r3', status: 'running', sessionId: 'session-gone', phase: 'working',
+      steps: 3, lastTool: 'write', updatedAt: 1, error: null, artifactsCount: 0,
+    })
+    const second = createTaskRunner({
+      dirs, workspaceRoot: workspace, maxConcurrentTasks: 1, throttleMs: 0, now: () => 5000,
+      dispatchTask: async () => ({ sessionId: 'x', followup: () => {}, flush: async () => {}, cancel: () => {} }),
+    })
+    const recovered = second.recoverRunningTasks()
+    const statusR3 = readJsonFile(join(workspace, 'task_r3', TASK_FILES.status))?.value
+    check('★ 孤儿 running → failed(bridge_restart)', recovered === 1 && statusR3?.status === 'failed' && String(statusR3?.error).includes('bridge_restart'))
+    check('孤儿恢复后 outbox 也 failed', readJsonFile(join(dirs.outboxDir, 'task_r3.json'))?.value?.status === 'failed')
+    check('孤儿恢复没有重复创建会话', created.length === 3)
+
+    runner.dispose()
+    second.dispose()
+  } finally {
+    removeTree(root)
   }
 }
 

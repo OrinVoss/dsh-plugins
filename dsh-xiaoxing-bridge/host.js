@@ -1,32 +1,43 @@
 /**
  * 跨实例任务投递桥 · 编程助手侧（desktop 实例）宿主插件。
  *
- * ## 它做什么
+ * ## 它做什么（协议 v2）
  *
- * 每 3 秒扫一次共享 `inbox/`：发现**已批准**的新任务，就把它当成一条用户消息
- * 投进目标会话（`session-331d9500…`，工作区 `D:\桌面\自主工作空间`），
- * 然后把那个会话的进度与最终答复写进 `outbox/`，让小星轮询。
+ * 每 3 秒扫一次共享 `inbox/`：发现**已批准**的新任务，就为它**新建一个独立 DSH 会话**
+ * （`createSession({ cwd: <workspaceRoot>/<taskId>, agentPreset })`，标题 `handoff-<taskId>`），
+ * 把任务当成一条用户消息投进去；同时把这个任务的进度/状态/结果分别写进
+ * `任务目录/progress.jsonl`、`status.json`、`结果.md`，outbox 只留摘要（兼容旧读法）。
+ *
+ * 并发上限默认 2（`maxConcurrentTasks`）：最多两个任务会话同时跑，第 3 个保持 `queued`，
+ * **用户的会话完全不参与**（一任务一会话，需求书 #50）。
  *
  * ## 为什么必须在这里做
  *
- * 「另一个进程往会话里塞一条消息并叫醒它」只能靠宿主服务：
+ * 「另一个进程新建会话并叫醒它」只能靠宿主服务：
  *
  * ```js
- * const resolved = await ctx.sessionController.resolveAgent(sessionId)
- * resolved.agent.followup(createUserMessage({ content, source: { kind: 'handoff' } }))
- * await ctx.sessions.flush(resolved.agent.session)
+ * const created = await ctx.sessionController.createSession({ cwd, agentPreset })
+ * created.agent.followup(createUserMessage({ content, source: { kind: 'handoff' } }))
+ * await ctx.sessions.flush(created.agent.session)
  * ```
  *
  * 抄的是手机通道 / 看门狗的写法（`catch` 里的失败一律只记日志，
  * **不让一次投递失败把插件带崩** —— 桥崩了没人知道，比投失败更糟）。
  *
- * ## 三个行为约定
+ * ## 权限 preset（需求书 §3.4）
  *
- * 1. **一次只跑一条**：同一会话并发两条任务，正文会缠在一起，"最终答复"也说不清是谁的。
- * 2. **进度写盘最多每 3 秒一次**（`throttleMs`）：工具调用一串串来，不节流就是把
- *    磁盘当日志写，还会让对面每 3 秒看到一次"变化"。
- * 3. **状态跃迁不受节流**：queued→running、running→done 必须立刻可见，
- *    否则小星看到的是"卡在排队"。
+ * 新会话的**权限 preset 必须显式设置**并写进交付说明：
+ *   · L1/L2（低/中风险）：`taskPermissionPreset`（默认 `danger-full-access`）——
+ *     任务级审批已经做过，工具级不再逐个弹批，避免双重审批疲劳；
+ *   · L3（高风险）：`highRiskPermissionPreset`（默认 `workspace-write`）——
+ *     **保留工具级审批（双保险）**，执行时遇到越界会弹批/被拒。
+ * 设置走 `ctx.get('permissionPresets').set(session, name)`（DSH 官方权限预设服务；
+ * 桌面实例默认 preset 是 `standard` 的 agentPreset，与权限 preset 是两件事）。
+ *
+ * ## 回滚
+ *
+ * `sessionPerTask: false` → 退回旧行为（固定 `sessionId`、单任务串行、只写 outbox），
+ * 代码路径就是原来的 `createRunner`，见 bridge-core 文件头。
  *
  * ## ⚠️ 装完要重启 desktop 实例才生效
  *
@@ -40,10 +51,14 @@ import { dirname } from 'node:path'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 import {
+  agentSessionIdOf,
+  composeHandoffTitle,
   composeTaskMessage,
   createRunner,
+  createTaskRunner,
   ensureDirs,
   pathsOf,
+  PROTOCOL_VERSION,
 } from './bridge-core.js'
 
 export const name = 'xiaoxing-bridge'
@@ -61,28 +76,47 @@ export const inject = ['sessionController', 'sessions']
 const DEFAULTS = {
   /** 共享总线目录。空 = 插件不启动（宁可什么都不做，也别往猜出来的路径写） */
   bridgeDir: '',
-  /** 目标会话：投给谁。空 = 插件不启动 */
+  /** v1 兜底模式的目标会话（`sessionPerTask: false` 时必填；v2 只用于心跳展示） */
   sessionId: '',
   /** 扫 inbox 的间隔（规格：3 秒） */
   pollIntervalMs: 3_000,
-  /** outbox 写盘节流（规格：最多每 3 秒一次） */
+  /** outbox / status.json 写盘节流（规格：最多每 3 秒一次）。progress.jsonl 不节流。 */
   throttleMs: 3_000,
   /** 没有批准记录就不投（默认 true，和"批准前不投递"的规格一致） */
   requireApproval: true,
-  /** 回传正文上限（字符） */
+  /** 回传正文上限（字符）：只作用于 outbox 摘要；`结果.md` 不截断 */
   maxResultChars: 8_000,
   /** 一条任务卡多久算超时（0 = 不判） */
   staleActiveMs: 30 * 60_000,
-  /** 投递失败重试几次（刚重启时服务可能还没就绪，别把瞬时失败写成任务失败） */
+  /** 建会话/投递失败重试几次（刚重启时服务可能还没就绪） */
   maxDispatchAttempts: 3,
   /** 日志。空 = 不写文件 */
   logFile: '',
-  /** 心跳文件（写"我还活着 + 当前在跑哪条"，排障第一现场） */
+  /** 心跳文件（写"我还活着 + 当前在跑哪几条"，排障第一现场） */
   heartbeatFile: '',
   /** 心跳间隔 */
   heartbeatIntervalMs: 30_000,
   /** 停开关：文件存在就不再投递（删掉即恢复，不用重启） */
   killSwitchFile: '',
+
+  // ── 协议 v2（需求书 #50） ─────────────────────────────────────
+  /** true = 一任务一会话（v2）；false = 旧行为（固定会话、单任务串行，秒回滚） */
+  sessionPerTask: true,
+  /** 任务目录父目录（任务目录 = <workspaceRoot>/<taskId>）。空 = bridgeDir 的上一级 */
+  workspaceRoot: '',
+  /** 同时最多跑几个任务会话（默认 2）；多出来的保持 queued，不报错 */
+  maxConcurrentTasks: 2,
+  /** 新会话用的 agent preset（工具面）。桌面实例默认 = standard（读 asar 核实，2026-11-08） */
+  agentPreset: 'standard',
+  /** L1/L2 任务会话的**权限 preset**（沙箱+审批一起设）。L1/L2 已做过任务级审批，工具级不再弹批 */
+  taskPermissionPreset: 'danger-full-access',
+  /** L3 高风险任务会话的权限 preset：保留工具级审批（双保险） */
+  highRiskPermissionPreset: 'workspace-write',
+  /** 权限 preset 服务不可用时，退回只设 approval 策略（'never' / 'ask' / '' = 不动） */
+  lowRiskApprovalPolicy: 'never',
+  highRiskApprovalPolicy: '',
+  /** 会话标题模板里的前缀（标题 = <prefix><taskId>） */
+  sessionTitlePrefix: 'handoff-',
 }
 
 export function apply(ctx, rawConfig) {
@@ -117,10 +151,24 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /** 拿可选服务（Cordis 的 ctx.get：没挂载返回 undefined，不会抛）。 */
+  function getService(serviceName) {
+    try {
+      return typeof ctx.get === 'function' ? ctx.get(serviceName) : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   const bridgeDir = String(config.bridgeDir ?? '').trim()
-  const sessionId = String(config.sessionId ?? '').trim()
-  if (!bridgeDir || !sessionId) {
-    log(`配置不全（bridgeDir=${JSON.stringify(bridgeDir)}，sessionId=${JSON.stringify(sessionId)}）—— 跨实例桥不启动`)
+  const sessionPerTask = config.sessionPerTask !== false
+  const legacySessionId = String(config.sessionId ?? '').trim()
+  if (!bridgeDir) {
+    log(`配置不全（bridgeDir=${JSON.stringify(bridgeDir)}）—— 跨实例桥不启动`)
+    return
+  }
+  if (!sessionPerTask && !legacySessionId) {
+    log('sessionPerTask=false 但没有 sessionId —— 旧模式不知道投给谁，跨实例桥不启动')
     return
   }
 
@@ -132,6 +180,13 @@ export function apply(ctx, rawConfig) {
     return
   }
 
+  /**
+   * 任务目录父目录。必须和小星侧配成同一个；没配时按 `bridgeDir` 的上一级推算
+   * （现有布局就是 `...\自主工作空间\_bridge`），并打一行日志。
+   */
+  const workspaceRoot = String(config.workspaceRoot ?? '').trim() || dirname(bridgeDir)
+  if (!String(config.workspaceRoot ?? '').trim()) log(`没配 workspaceRoot —— 按 bridgeDir 的上一级推算：${workspaceRoot}`)
+
   const killed = () => Boolean(config.killSwitchFile) && existsSync(config.killSwitchFile)
 
   let stopped = false
@@ -139,19 +194,98 @@ export function apply(ctx, rawConfig) {
   let heartbeatTimer = null
   let ticking = false
 
+  /** 设置新会话标题（`handoff-<taskId>`，GUI 里好找）。失败只记日志，不影响任务。 */
+  function applySessionTitle(agent, taskId) {
+    const title = `${String(config.sessionTitlePrefix ?? 'handoff-')}${taskId}`
+    const titles = getService('sessionTitle')
+    if (titles?.rename) {
+      try {
+        titles.rename(agent.session, title)
+        return true
+      } catch (error) {
+        log(`设置会话标题失败（${title}）：${error?.message}`)
+      }
+    } else {
+      log(`没有 sessionTitle 服务 —— 新会话标题没设成 ${title}（不影响任务）`)
+    }
+    return false
+  }
+
   /**
-   * 真正把任务投进会话。
+   * 显式设置新会话的**权限 preset**（需求书 §3.4：必须显式传，并写进交付说明）。
    *
-   * `flush` 必须 await：不 await 的话 outbox 会先写着 running，而消息可能还没进会话，
-   * 一旦这一步抛错就永远没人知道任务没投出去。
+   * L1/L2 → `taskPermissionPreset`（默认 danger-full-access，approval=never，不逐个弹批）；
+   * L3    → `highRiskPermissionPreset`（默认 workspace-write，approval=ask，保留工具级审批）。
    */
-  async function dispatch(task) {
-    const resolved = await ctx.sessionController.resolveAgent(sessionId)
-    if (!resolved?.agent) throw new Error(`resolveAgent 没给出 agent（${sessionId}）`)
+  function applyTaskPermission(agent, risk) {
+    const presetName = String(risk === 'high' ? config.highRiskPermissionPreset : config.taskPermissionPreset).trim()
+    const presets = getService('permissionPresets')
+    if (presets?.set && presetName) {
+      try {
+        presets.set(agent.session, presetName)
+        log(`任务会话权限 preset → ${presetName}（risk=${risk ?? 'unknown'}）`)
+        return true
+      } catch (error) {
+        log(`设置权限 preset 失败（${presetName}）：${error?.message} —— 退回 approval 策略`)
+      }
+    }
+    const policy = String(risk === 'high' ? config.highRiskApprovalPolicy : config.lowRiskApprovalPolicy).trim()
+    const approval = getService('approval')
+    if (approval?.setPolicy && policy) {
+      try {
+        approval.setPolicy(agent, policy)
+        log(`任务会话 approval 策略 → ${policy}（risk=${risk ?? 'unknown'}）`)
+        return true
+      } catch (error) {
+        log(`设置 approval 策略失败（${policy}）：${error?.message}`)
+      }
+    }
+    return false
+  }
+
+  /**
+   * 给一个任务新建独立会话（v2 的 dispatchTask）。
+   *
+   * **只建会话、不 followup**：运行器会先登记 active 再发正文，
+   * 否则 turn/start、tool/call 可能在 flush 期间早到，被当成"别人的事件"丢掉。
+   */
+  async function dispatchTaskV2(task, workdir) {
+    const createRequest = { cwd: workdir }
+    const agentPreset = String(config.agentPreset ?? '').trim()
+    if (agentPreset) createRequest.agentPreset = agentPreset
+    const created = await ctx.sessionController.createSession(createRequest)
+    const agent = created?.agent
+    if (!agent) throw new Error('createSession 没返回 agent')
+    const sessionId = agentSessionIdOf(agent)
+    if (!sessionId) throw new Error('createSession 返回的会话没有 id')
+    applySessionTitle(agent, task.taskId)
+    applyTaskPermission(agent, task.risk)
+    log(`为 ${task.taskId} 新建会话 ${sessionId}（cwd=${workdir}，agentPreset=${agentPreset || '（实例默认）'}）`)
+    return {
+      sessionId,
+      agent,
+      followup: (text) =>
+        agent.followup(
+          createUserMessage({
+            content: [{ type: 'text', text }],
+            // 自定义 source.kind：会话日志里能分清"用户打的"和"另一个实例投的"
+            source: { kind: 'handoff' },
+          }),
+        ),
+      flush: () => ctx.sessions.flush(agent.session),
+      cancel: (cause) => agent.cancel?.(cause),
+      whenIdle: () => agent.whenIdle?.(),
+    }
+  }
+
+  /**
+   * 旧模式（v1）的投递：固定会话、单任务串行。行为与旧版完全一致 —— 回滚用。
+   */
+  async function dispatchLegacy(task) {
+    const resolved = await ctx.sessionController.resolveAgent(legacySessionId)
+    if (!resolved?.agent) throw new Error(`resolveAgent 没给出 agent（${legacySessionId}）`)
     const message = createUserMessage({
       content: [{ type: 'text', text: composeTaskMessage(task) }],
-      // 自定义 source.kind：会话日志里能分清"用户打的"和"另一个实例投的"，
-      // 认领回合也靠它（见 bridge-core 的 onEvent）
       source: { kind: 'handoff' },
     })
     resolved.agent.followup(message)
@@ -160,10 +294,26 @@ export function apply(ctx, rawConfig) {
 
   const runner = (() => {
     try {
+      if (sessionPerTask) {
+        return createTaskRunner({
+          dirs,
+          workspaceRoot,
+          dispatchTask: dispatchTaskV2,
+          sessionId: legacySessionId,
+          requireApproval: config.requireApproval !== false,
+          throttleMs: numberOr(config.throttleMs, DEFAULTS.throttleMs),
+          maxResultChars: Math.max(200, numberOr(config.maxResultChars, DEFAULTS.maxResultChars)),
+          staleActiveMs: numberOr(config.staleActiveMs, 0),
+          maxDispatchAttempts: Math.max(1, numberOr(config.maxDispatchAttempts, DEFAULTS.maxDispatchAttempts)),
+          maxConcurrentTasks: Math.max(1, numberOr(config.maxConcurrentTasks, DEFAULTS.maxConcurrentTasks)),
+          log,
+          isKilled: killed,
+        })
+      }
       return createRunner({
         dirs,
-        sessionId,
-        dispatch,
+        sessionId: legacySessionId,
+        dispatch: dispatchLegacy,
         requireApproval: config.requireApproval !== false,
         throttleMs: numberOr(config.throttleMs, DEFAULTS.throttleMs),
         maxResultChars: Math.max(200, numberOr(config.maxResultChars, DEFAULTS.maxResultChars)),
@@ -190,8 +340,10 @@ export function apply(ctx, rawConfig) {
         `${JSON.stringify(
           {
             at: new Date().toISOString(),
+            protocolVersion: PROTOCOL_VERSION,
             bridgeDir,
-            sessionId,
+            workspaceRoot,
+            sessionPerTask,
             killed: killed(),
             requireApproval: config.requireApproval !== false,
             ...runner.status(),
@@ -211,7 +363,7 @@ export function apply(ctx, rawConfig) {
     ticking = true
     try {
       const outcome = await runner.tick()
-      if (outcome.dispatched) beat()
+      if (outcome?.dispatched) beat()
     } catch (error) {
       log(`tick 出错：${error?.stack ?? error}`)
     } finally {
@@ -219,7 +371,7 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  // 会话事件：进度 / 终态的唯一来源
+  // 会话事件：进度 / 终态的唯一来源（v2 按 sessionId 路由到对应任务）
   const disposeEvents = ctx.on('session/event', (session, event) => {
     try {
       const snapshot = runner.onEvent(session?.id, event)
@@ -238,13 +390,18 @@ export function apply(ctx, rawConfig) {
   heartbeatTimer = setInterval(beat, Math.max(5_000, numberOr(config.heartbeatIntervalMs, DEFAULTS.heartbeatIntervalMs)))
   heartbeatTimer.unref?.()
 
-  // 启动先跑一次：把上次没跑完的 running 标成 failed，并接手已排队的任务
+  // 启动先跑一次：把上次没跑完的 running 标成 failed(bridge_restart)，并接手已排队的任务
   tick().catch((error) => log(`首轮 tick 抛了：${error?.message}`))
   beat()
 
   log(
-    `跨实例桥起来了：共享目录 ${bridgeDir}，目标会话 ${sessionId}，每 ` +
-      `${Math.round(numberOr(config.pollIntervalMs, DEFAULTS.pollIntervalMs) / 1000)} 秒扫一次，` +
+    `跨实例桥起来了：共享目录 ${bridgeDir}，` +
+      (sessionPerTask
+        ? `**一任务一会话**（最多同时 ${Math.max(1, numberOr(config.maxConcurrentTasks, DEFAULTS.maxConcurrentTasks))} 条），` +
+          `任务根目录 ${workspaceRoot}，agentPreset=${String(config.agentPreset ?? '').trim() || '（实例默认）'}，` +
+          `权限 preset：普通=${String(config.taskPermissionPreset ?? '').trim() || '（不改）'} / 高风险=${String(config.highRiskPermissionPreset ?? '').trim() || '（不改）'}，`
+        : `旧模式（固定会话 ${legacySessionId}、串行），`) +
+      `每 ${Math.round(numberOr(config.pollIntervalMs, DEFAULTS.pollIntervalMs) / 1000)} 秒扫一次，` +
       `${config.requireApproval !== false ? '要求批准' : '⚠️ 不要求批准（requireApproval=false）'}`,
   )
   if (killed()) log(`⚠️ 停开关已存在（${config.killSwitchFile}）—— 不投递`)

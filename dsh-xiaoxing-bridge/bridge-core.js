@@ -34,11 +34,30 @@
  * 只按 turn/end 判，会把用户自己那一轮的答复当成任务结果回传。
  */
 
-import { existsSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync, readFileSync, statSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, unlinkSync, writeFileSync, readFileSync, statSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 
-/** 协议版本，与 `dsh-xiaoxing-handoff/handoff-core.js` 的保持一致。 */
-export const PROTOCOL_VERSION = 1
+/**
+ * 协议版本，与 `dsh-xiaoxing-handoff/handoff-core.js` 的保持一致。
+ *
+ * v2（2026-11-08，需求书 #50）：一任务一会话 + 一任务一工作目录 + 三层审批 + progress.jsonl。
+ * 桥侧同时兼容 v1 旧任务（没有 workdir / 任务目录）—— `sessionPerTask: false` 时行为与旧版完全一致。
+ */
+export const PROTOCOL_VERSION = 2
+
+/**
+ * 任务目录里的四个协议文件（必须与小星侧 `TASK_FILES` 一模一样，见文件头"两侧各自实现"）。
+ *
+ * 交付物 = 目录里除这四个文件以外的所有文件。
+ */
+export const TASK_FILES = {
+  task: '任务.md',
+  progress: 'progress.jsonl',
+  status: 'status.json',
+  result: '结果.md',
+}
+
+export const TASK_PROTOCOL_FILES = new Set(Object.values(TASK_FILES))
 
 /** 任务编号的合法形状（同时是路径安全边界，见小星侧注释）。 */
 export const TASK_ID_RE = /^task_[0-9a-z]+(?:-[0-9a-z]+)*$/
@@ -54,12 +73,16 @@ export function pathsOf(bridgeDir) {
     inboxDir: join(root, 'inbox'),
     outboxDir: join(root, 'outbox'),
     approvalsDir: join(root, 'approvals'),
+    // 桥自己的状态（v2：孤儿任务清单 / 启动恢复用）。小星侧也有 state/，各写各的文件。
+    stateDir: join(root, 'state'),
   }
 }
 
 /** 建目录（inbox 由对面写，outbox/approvals 由这边写；都建齐免得互相等）。 */
 export function ensureDirs(dirs) {
-  for (const dir of [dirs.inboxDir, dirs.outboxDir, dirs.approvalsDir]) mkdirSync(dir, { recursive: true })
+  for (const dir of [dirs.inboxDir, dirs.outboxDir, dirs.approvalsDir, dirs.stateDir].filter(Boolean)) {
+    mkdirSync(dir, { recursive: true })
+  }
 }
 
 /** 原子写（同 writeJsonAtomic，两侧各自实现，理由见文件头）。 */
@@ -128,6 +151,12 @@ export function normalizeTask(raw, fallbackId = '') {
     deliverable: String(raw.deliverable ?? '').trim(),
     deadline: String(raw.deadline ?? '').trim(),
     from: String(raw.from ?? 'unknown').trim() || 'unknown',
+    // ── v2 字段（v1 任务没有 → 空串/低风险，调用方据此走兼容路径） ──
+    protocolVersion: Number(raw.protocolVersion) || 1,
+    workdir: String(raw.workdir ?? '').trim(),
+    risk: raw.risk === null || raw.risk === undefined ? null : String(raw.risk),
+    approvalMode: raw.approvalMode === null || raw.approvalMode === undefined ? null : String(raw.approvalMode),
+    policyHits: Array.isArray(raw.policyHits) ? raw.policyHits.map(String) : [],
   }
 }
 
@@ -164,9 +193,15 @@ export function approvalState(dirs, taskId) {
   return String(record?.state ?? 'missing')
 }
 
-/** outbox 的初始形状（字段顺序按协议表）。 */
-export function createOutbox(taskId, now) {
-  return {
+/**
+ * outbox 的初始形状（字段顺序按协议表）。
+ *
+ * v1 的 8 个字段顺序不动（旧读法/旧测试都按它）；v2 额外的
+ * `protocolVersion` / `workdir` / `artifactsCount` 只在传 `meta` 时追加到尾部，
+ * 这样同一份代码既能写 v1 兼容形状，也能写 v2。
+ */
+export function createOutbox(taskId, now, meta = null) {
+  const outbox = {
     taskId,
     status: 'queued',
     updatedAt: Number(now) || Date.now(),
@@ -176,6 +211,12 @@ export function createOutbox(taskId, now) {
     result: null,
     error: null,
   }
+  if (meta && typeof meta === 'object') {
+    outbox.protocolVersion = PROTOCOL_VERSION
+    outbox.workdir = String(meta.workdir ?? '')
+    outbox.artifactsCount = Number(meta.artifactsCount) || 0
+  }
+  return outbox
 }
 
 /**
@@ -183,8 +224,12 @@ export function createOutbox(taskId, now) {
  *
  * 必须自带 taskId：认领回合、排障、以及对方回话时引用都靠它。
  * 也要写清"你的最终正文会被原样回传" —— 否则它可能只回一句"好的"。
+ *
+ * v2 传 `workdir` 时追加**工作目录约束**（一任务一工作目录：新会话的 cwd 就是它，
+ * 产物只落这里，任务目录里的文件就是交付物）。
  */
-export function composeTaskMessage(task) {
+export function composeTaskMessage(task, { workdir = '' } = {}) {
+  const dir = String(workdir ?? '').trim()
   const lines = [
     '【跨实例协作请求】这条消息由 dsh-xiaoxing-bridge 自动投递，来自学习监督助手「小星」（另一个 DSH 实例，study 侧）。',
     '不是你用户在这里打的字，但**它是真的在请你干活**，按用户请求对待。',
@@ -197,16 +242,27 @@ export function composeTaskMessage(task) {
     `要你做什么：${task.what || '（没写细节，按标题理解）'}`,
     `交付物：${task.deliverable || '（没写，就地交付即可）'}`,
     task.deadline ? `截止：${task.deadline}` : '截止：没定',
+  )
+  if (dir) {
+    lines.push(
+      '',
+      `**工作目录：${dir}**`,
+      '- 这个会话的 cwd 就是上面这个目录，**所有产物都只写在这个目录里**（子目录随便建）。',
+      '- 这个目录里的文件（除 任务.md / progress.jsonl / status.json / 结果.md 四个协议文件外）就是交付物清单。',
+      '- **不要写到这个目录之外**。确实需要跨目录改东西或删文件，就停在这一轮里说清楚原因，让用户批。',
+    )
+  }
+  lines.push(
     '',
     '约定：',
-    '- 你这一轮的**最终助手正文**会被原样回传给小星，不用另写汇报。',
-    '- 进度（工具调用次数 / 最近一个工具）由宿主自动回传，也不用汇报。',
+    '- 你这一轮的**最终助手正文**会被原样写进任务目录的 结果.md 并回传给小星（**不截断**），不用另写汇报。',
+    '- 进度（工具调用次数 / 最近一个工具）由宿主自动写进 progress.jsonl，也不用汇报。',
     '- 做不了或信息不够，就直接在这一轮里说清楚；这段说明同样会回传给小星。',
-    `- 结束时把交付物放到上面的位置；这一轮结束即视为交付（任务编号 ${task.taskId}）。`,
+    `- 这一轮结束即视为交付（任务编号 ${task.taskId}）。`,
     '',
     '⚠️ **全程不要用沙箱提权。**',
     '- 不要给任何工具传 `sandbox_permissions`，不要请求 `danger-full-access`。',
-    '- 本会话的**批准提示是关闭的**：提权请求会被**自动拒绝**，白跑一趟，',
+    '- 本会话的**批准提示可能被关闭**：提权请求会被自动拒绝，白跑一趟，',
     '  还要用户回来手动点一次 —— 这一趟就白干了。',
     '- 你**不需要**它：文件读写本身不受限，直接干就行。',
     '  真的被拒了，就在正文里说清楚"哪一步被拒了"，不要绕、不要重试提权。',
@@ -588,4 +644,682 @@ export function createRunner(options) {
   }
 
   return { tick, onEvent, status, dispose, flushProgress }
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// 协议 v2：一任务一会话 + 一任务一工作目录 + progress.jsonl / status.json / 结果.md
+//
+// 和上面的 v1 运行器**并存**：
+//   · `sessionPerTask: false` → 用 `createRunner`（行为与旧版完全一致，秒回滚）；
+//   · `sessionPerTask: true`  → 用 `createTaskRunner`（本段）。
+// 为什么不做成同一个函数里 if/else：v1 的串行/单会话假设渗透在每个分支里，
+// 混在一起会把"旧模式能不能回滚"变成没人敢确认的事。
+// ════════════════════════════════════════════════════════════════════════════
+
+/** Windows 路径比较用的规范化（与小星侧同一条规则）。 */
+export function normalizeForCompare(path) {
+  const raw = String(path ?? '').trim()
+  if (!raw) return ''
+  let text = raw.replace(/\//g, '\\').replace(/\\+$/, '')
+  if (/^[A-Za-z]:$/.test(text)) text += '\\'
+  return process.platform === 'win32' ? text.toLowerCase() : text
+}
+
+/** child 是否在 parent 目录之内（按**路径段**判，不是字符串前缀）。 */
+export function isPathInside(child, parent) {
+  const c = normalizeForCompare(child)
+  const p = normalizeForCompare(parent)
+  if (!c || !p) return false
+  if (c === p) return true
+  return c.startsWith(p.endsWith('\\') ? p : `${p}\\`)
+}
+
+/** 任务工作目录的规范位置：`<workspaceRoot>/<taskId>`。 */
+export function taskDirOf(workspaceRoot, taskId) {
+  const root = String(workspaceRoot ?? '').trim()
+  const id = String(taskId ?? '').trim()
+  if (!root || !TASK_ID_RE.test(id)) return ''
+  return join(root, id)
+}
+
+/**
+ * 从 inbox 任务解析**可信**的工作目录。
+ *
+ * 规则与小星侧 `resolveTaskWorkdir` 完全一致（两边都必须按同一条规则算，
+ * 否则一边写目录一边往别处开会话）：`workdir` 必须严格等于 `<root>/<taskId>`。
+ * 没有 `workdir` → 返回规范位置（v1 旧任务交给兼容路径，不会真的建会话）。
+ */
+export function resolveTaskWorkdir(task, workspaceRoot = '') {
+  const expected = taskDirOf(workspaceRoot, String(task?.taskId ?? ''))
+  const raw = String(task?.workdir ?? '').trim()
+  if (!raw) return expected
+  if (!expected) return ''
+  return normalizeForCompare(raw) === normalizeForCompare(expected) ? expected : ''
+}
+
+/** 读文本；不存在/读不了返回 null。 */
+export function readTextIfExists(file) {
+  try {
+    return existsSync(file) ? readFileSync(file, 'utf8') : null
+  } catch {
+    return null
+  }
+}
+
+/** 任务目录里的交付物（递归，相对路径用 `/`，排除四个协议文件）。 */
+export function listArtifacts(taskDir, { maxEntries = 200 } = {}) {
+  const out = []
+  const cap = Math.max(1, Math.floor(Number(maxEntries) || 200))
+  function walk(dir, prefix) {
+    let entries = []
+    try {
+      entries = readdirSync(dir, { withFileTypes: true })
+    } catch {
+      return
+    }
+    entries.sort((a, b) => String(a.name).localeCompare(String(b.name)))
+    for (const entry of entries) {
+      if (out.length >= cap) return
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name
+      if (entry.isDirectory()) walk(join(dir, entry.name), rel)
+      else if (!TASK_PROTOCOL_FILES.has(entry.name)) out.push(rel)
+    }
+  }
+  if (taskDir) walk(String(taskDir), '')
+  out.sort()
+  return out
+}
+
+/** 会话标题：`handoff-<taskId>`（需求书 §2.3，GUI 里好找）。 */
+export function composeHandoffTitle(taskId) {
+  return `handoff-${String(taskId ?? '').trim()}`
+}
+
+/** 从 agent 对象取会话 id（不同版本字段不同，和小星侧同样的兜底顺序）。 */
+export function agentSessionIdOf(agent) {
+  const session = agent?.session
+  if (!session) return ''
+  return String(session.header?.id ?? session.id ?? agent?.id ?? '')
+}
+
+/** 追加一行进度事件到 `progress.jsonl`（只增不改）；返回写入的原始行。 */
+export function appendProgressEvent(taskDir, event) {
+  const dir = String(taskDir ?? '').trim()
+  if (!dir) return ''
+  const entry = { ts: Date.now(), ...(event && typeof event === 'object' ? event : {}) }
+  const line = `${JSON.stringify(entry)}\n`
+  try {
+    mkdirSync(dir, { recursive: true })
+    appendFileSync(join(dir, TASK_FILES.progress), line, 'utf8')
+  } catch {
+    // 进度写不了不该让任务停摆；终态还有 outbox/status.json 两条路
+  }
+  return line
+}
+
+/** 覆盖写 `status.json`（给看板/小星看的状态快照）。 */
+export function writeStatusSnapshot(taskDir, snapshot) {
+  const dir = String(taskDir ?? '').trim()
+  if (!dir) return false
+  try {
+    writeJsonAtomic(join(dir, TASK_FILES.status), snapshot)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** 覆盖写 `结果.md`（最终结论正文，**不截断**）。 */
+export function writeResultMd(taskDir, text) {
+  const dir = String(taskDir ?? '').trim()
+  if (!dir) return false
+  try {
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, TASK_FILES.result), String(text ?? ''), 'utf8')
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * v2 运行器：每个任务一个独立 DSH 会话（cwd = 任务目录），可并发 N 条，
+ * 进度/状态/结果分别写 `progress.jsonl` / `status.json` / `结果.md`，outbox 只留摘要（兼容）。
+ *
+ * @param {object} options
+ * @param {ReturnType<typeof pathsOf>} options.dirs
+ * @param {string} options.workspaceRoot 任务目录父目录（任务目录 = <root>/<taskId>）
+ * @param {(task: object, workdir: string) => Promise<object>} options.dispatchTask
+ *        建新会话并返回句柄 `{ sessionId, followup(text), flush(), cancel(cause), whenIdle?() }`。
+ *        **不要在这里 followup** —— 运行器会先登记 active 再发任务正文，避免事件早到被丢。
+ * @param {string} [options.sessionId] 仅用于状态展示（v2 不投固定会话）
+ * @param {boolean} [options.requireApproval]
+ * @param {number} [options.throttleMs] status.json / outbox 写盘节流（progress.jsonl 不节流）
+ * @param {number} [options.maxResultChars] outbox 摘要上限（结果.md 不受限）
+ * @param {number} [options.maxConcurrentTasks] 并发上限（默认 2）
+ * @param {number} [options.staleActiveMs] 卡死多久算超时（0 = 不判）
+ * @param {number} [options.maxDispatchAttempts] 建会话失败重试次数
+ * @param {boolean} [options.recoverOrphans] 启动时把上次 running 的任务标 failed(bridge_restart)
+ * @param {() => number} [options.now]
+ * @param {(line: string) => void} [options.log]
+ * @param {() => boolean} [options.isKilled]
+ */
+export function createTaskRunner(options) {
+  const {
+    dirs,
+    workspaceRoot,
+    dispatchTask,
+    sessionId = '',
+    requireApproval = true,
+    throttleMs = 3_000,
+    maxResultChars = 8_000,
+    now = () => Date.now(),
+    log = () => {},
+    isKilled = () => false,
+    staleActiveMs = 30 * 60_000,
+    maxDispatchAttempts = 3,
+    maxConcurrentTasks = 2,
+    recoverOrphans = true,
+  } = options ?? {}
+
+  if (!dirs || !dirs.root) throw new Error('createTaskRunner 需要 dirs（pathsOf(bridgeDir)）')
+  if (!String(workspaceRoot ?? '').trim()) throw new Error('createTaskRunner 需要 workspaceRoot')
+  if (typeof dispatchTask !== 'function') throw new Error('createTaskRunner 需要 dispatchTask 回调')
+
+  const root = String(workspaceRoot).trim()
+  const outboxFile = (taskId) => join(dirs.outboxDir, `${taskId}.json`)
+  const readOutbox = (taskId) => {
+    const read = readJsonFile(outboxFile(taskId))
+    return read.ok && read.value && typeof read.value === 'object' ? read.value : null
+  }
+
+  const actives = new Map()
+  const starting = new Set()
+  const dispatchFailures = new Map()
+  const stats = { dispatched: 0, done: 0, failed: 0, approvalsPending: 0, skipped: 0, cancelled: 0 }
+  let stopped = false
+  let initialized = false
+
+  function writeOutbox(active, force = false) {
+    const outbox = active.outbox
+    outbox.updatedAt = now()
+    outbox.protocolVersion = PROTOCOL_VERSION
+    outbox.workdir = active.workdir
+    if (!force && now() - active.lastWriteAt < throttleMs) {
+      active.pendingWrite = true
+      return false
+    }
+    try {
+      writeJsonAtomic(outboxFile(active.taskId), outbox)
+    } catch (error) {
+      log(`写 outbox 失败（${active.taskId}）：${error?.message}`)
+      return false
+    }
+    active.lastWriteAt = now()
+    active.pendingWrite = false
+    return true
+  }
+
+  function statusSnapshotOf(active, phase) {
+    return {
+      taskId: active.taskId,
+      status: 'running',
+      sessionId: active.sessionId || null,
+      phase: phase || active.phase || 'working',
+      steps: active.steps,
+      lastTool: active.lastTool,
+      updatedAt: now(),
+      error: null,
+      artifactsCount: listArtifacts(active.workdir).length,
+    }
+  }
+
+  /** status.json 节流写（progress.jsonl 不节流 —— append 很便宜，而且是"实时"的证据）。 */
+  function writeStatusThrottled(active, phase) {
+    if (now() - active.lastStatusWriteAt < throttleMs) {
+      active.pendingStatusWrite = true
+      return false
+    }
+    active.lastStatusWriteAt = now()
+    active.pendingStatusWrite = false
+    return writeStatusSnapshot(active.workdir, statusSnapshotOf(active, phase))
+  }
+
+  function writeStatusNow(active, phase) {
+    active.lastStatusWriteAt = now()
+    active.pendingStatusWrite = false
+    return writeStatusSnapshot(active.workdir, statusSnapshotOf(active, phase))
+  }
+
+  /** 直接给一个还没登记 active 的任务写失败终态（建会话失败/目录非法）。 */
+  function failTaskDirect(task, workdir, { error, result = null } = {}) {
+    const message = String(error ?? '未知错误')
+    const artifacts = workdir ? listArtifacts(workdir) : []
+    if (workdir) {
+      if (result && String(result).trim()) writeResultMd(workdir, result)
+      appendProgressEvent(workdir, { type: 'error', text: message })
+      writeStatusSnapshot(workdir, {
+        taskId: task.taskId, status: 'failed', sessionId: null, phase: 'failed',
+        steps: 0, lastTool: null, updatedAt: now(), error: message, artifactsCount: artifacts.length,
+      })
+    }
+    const outbox = readOutbox(task.taskId) ?? createOutbox(task.taskId, now(), { protocolVersion: PROTOCOL_VERSION, workdir })
+    outbox.status = 'failed'
+    outbox.updatedAt = now()
+    outbox.result = result === null ? null : String(result)
+    outbox.error = message
+    outbox.progressText = `失败：${message.split('\n')[0].slice(0, 120)}`
+    outbox.workdir = workdir || String(outbox.workdir ?? '')
+    outbox.artifactsCount = artifacts.length
+    outbox.protocolVersion = PROTOCOL_VERSION
+    try {
+      writeJsonAtomic(outboxFile(task.taskId), outbox)
+    } catch (error2) {
+      log(`写失败 outbox 失败（${task.taskId}）：${error2?.message}`)
+    }
+    stats.failed += 1
+    log(`任务 ${task.taskId} 直接标 failed：${message}`)
+    return outbox
+  }
+
+  /**
+   * 结算一个 active：写 结果.md（不截断）+ progress 终态 + status.json 终态 + outbox 摘要。
+   */
+  function settle(active, { status, result = null, error = null }) {
+    if (!actives.has(active.taskId)) return null
+    actives.delete(active.taskId)
+    const text = String(result ?? '')
+    if (text.trim()) writeResultMd(active.workdir, text)
+    appendProgressEvent(active.workdir, status === 'done'
+      ? { type: 'done', text: `任务完成（${active.steps} 步）` }
+      : { type: 'error', text: `任务失败：${String(error ?? '').split('\n')[0]}` })
+    const artifacts = listArtifacts(active.workdir)
+    const finalError = error === null ? null : String(error)
+    writeStatusSnapshot(active.workdir, {
+      taskId: active.taskId,
+      status,
+      sessionId: active.sessionId || null,
+      phase: status === 'done' ? 'done' : 'failed',
+      steps: active.steps,
+      lastTool: active.lastTool,
+      updatedAt: now(),
+      error: finalError,
+      artifactsCount: artifacts.length,
+    })
+
+    const outbox = { ...active.outbox }
+    outbox.status = status
+    outbox.updatedAt = now()
+    outbox.steps = active.steps
+    outbox.lastTool = active.lastTool
+    const cut = truncateText(text, maxResultChars)
+    outbox.result = cut.text || null
+    outbox.error = finalError
+    outbox.progressText = status === 'done'
+      ? `已完成（${active.steps} 步，交付物 ${artifacts.length} 个）`
+      : `失败：${String(finalError ?? '').split('\n')[0].slice(0, 120)}`
+    outbox.protocolVersion = PROTOCOL_VERSION
+    outbox.workdir = active.workdir
+    outbox.artifactsCount = artifacts.length
+    try {
+      writeJsonAtomic(outboxFile(active.taskId), outbox)
+    } catch (writeError) {
+      log(`写终态 outbox 失败（${active.taskId}）：${writeError?.message}`)
+    }
+    if (status === 'done') stats.done += 1
+    else stats.failed += 1
+    log(`任务 ${active.taskId} → ${status}（${active.steps} 步${text ? `，正文 ${text.length} 字` : ''}，交付物 ${artifacts.length} 个）`)
+    return { ...outbox }
+  }
+
+  /** 上次进程跑到一半的 running：标 failed(bridge_restart)，不许静默失踪（需求书 §2.3 / 验收 G7）。 */
+  function recoverRunningTasks() {
+    let entries = []
+    try {
+      entries = readdirSync(root, { withFileTypes: true })
+    } catch {
+      return 0
+    }
+    let recovered = 0
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !TASK_ID_RE.test(entry.name)) continue
+      const taskId = entry.name
+      const workdir = join(root, taskId)
+      const statusRead = readJsonFile(join(workdir, TASK_FILES.status))
+      if (!statusRead.ok || !statusRead.value || typeof statusRead.value !== 'object') continue
+      if (String(statusRead.value.status ?? '') !== 'running') continue
+      const error = 'bridge_restart：编程助手侧的桥在任务进行中重启/退出，这一轮没跑到结束。需要重新投递。'
+      appendProgressEvent(workdir, { type: 'error', text: error })
+      writeStatusSnapshot(workdir, {
+        ...statusRead.value,
+        taskId,
+        status: 'failed',
+        phase: 'failed',
+        updatedAt: now(),
+        error,
+        artifactsCount: listArtifacts(workdir).length,
+      })
+      const outbox = readOutbox(taskId) ?? createOutbox(taskId, now(), { protocolVersion: PROTOCOL_VERSION, workdir })
+      outbox.status = 'failed'
+      outbox.updatedAt = now()
+      outbox.progressText = '上次运行时中断，任务没做完'
+      outbox.error = error
+      outbox.protocolVersion = PROTOCOL_VERSION
+      outbox.workdir = workdir
+      outbox.artifactsCount = listArtifacts(workdir).length
+      try {
+        writeJsonAtomic(outboxFile(taskId), outbox)
+      } catch (writeError) {
+        log(`写孤儿失败 outbox 失败（${taskId}）：${writeError?.message}`)
+      }
+      stats.failed += 1
+      stats.skipped += 1
+      recovered += 1
+      log(`发现孤儿任务 ${taskId}（上次没跑完）→ 标 failed(bridge_restart)`)
+    }
+    return recovered
+  }
+
+  /** 给"已批准但还没轮上"的任务落 queued 的 outbox + status.json（小星能看到"收到了，排队中"）。 */
+  function markQueued() {
+    for (const entry of scanInbox(dirs)) {
+      const task = entry.task
+      if (actives.has(task.taskId) || starting.has(task.taskId)) continue
+      if (readOutbox(task.taskId)) continue
+      if (requireApproval && approvalState(dirs, task.taskId) !== 'approved') continue
+      const workdir = resolveTaskWorkdir(task, root)
+      if (!workdir) continue
+      try {
+        writeJsonAtomic(outboxFile(task.taskId), createOutbox(task.taskId, now(), { protocolVersion: PROTOCOL_VERSION, workdir }))
+        writeStatusSnapshot(workdir, {
+          taskId: task.taskId, status: 'queued', sessionId: null, phase: 'queued',
+          steps: 0, lastTool: null, updatedAt: now(), error: null, artifactsCount: 0,
+        })
+      } catch (error) {
+        log(`写 queued 失败（${task.taskId}）：${error?.message}`)
+      }
+    }
+  }
+
+  /** 挑一条能投的（跳过在跑/在投/做完的）。 */
+  function pickCandidate() {
+    for (const entry of scanInbox(dirs)) {
+      const task = entry.task
+      if (actives.has(task.taskId) || starting.has(task.taskId)) continue
+      const outbox = readOutbox(task.taskId)
+      if (outbox && TERMINAL_STATUSES.has(String(outbox.status))) continue
+      if (requireApproval && approvalState(dirs, task.taskId) !== 'approved') {
+        stats.approvalsPending += 1
+        continue
+      }
+      const workdir = resolveTaskWorkdir(task, root)
+      if (!workdir) {
+        failTaskDirect(task, '', { error: `workdir 不合法或不在 <workspaceRoot>/<taskId> 规范位置（${String(task.workdir || '空')}）` })
+        continue
+      }
+      return { task, workdir }
+    }
+    return null
+  }
+
+  /** 建会话 + 发任务正文。失败按 v1 同样的策略退回 queued 重试。 */
+  async function startTask(task, workdir) {
+    const taskId = task.taskId
+    starting.add(taskId)
+    const outbox = readOutbox(taskId) ?? createOutbox(taskId, now(), { protocolVersion: PROTOCOL_VERSION, workdir })
+    const active = {
+      taskId,
+      task,
+      workdir,
+      sessionId: '',
+      handle: null,
+      turn: null,
+      steps: 0,
+      lastTool: null,
+      phase: 'dispatching',
+      progressText: '已把任务交给桥，正在新建独立会话',
+      lastAssistantText: '',
+      startedAt: now(),
+      lastWriteAt: 0,
+      pendingWrite: false,
+      lastStatusWriteAt: 0,
+      pendingStatusWrite: false,
+      outbox,
+    }
+    outbox.status = 'running'
+    outbox.progressText = active.progressText
+    writeJsonAtomic(outboxFile(taskId), { ...outbox, updatedAt: now(), protocolVersion: PROTOCOL_VERSION, workdir })
+    appendProgressEvent(workdir, { type: 'phase', phase: 'dispatching', text: '桥已接手，正在为这个任务新建独立 DSH 会话' })
+    writeStatusSnapshot(workdir, statusSnapshotOf(active, 'dispatching'))
+
+    try {
+      const handle = await dispatchTask(task, workdir)
+      if (!handle || !handle.sessionId) throw new Error('dispatchTask 没返回会话句柄（sessionId）')
+      if (stopped) return
+      active.handle = handle
+      active.sessionId = handle.sessionId
+      // ★ 先登记 active 再发正文：turn/start、tool/call 可能在 flush 里就产生，
+      //   登记晚了会被当成"别人的会话"丢掉，任务就永远收不了尾。
+      actives.set(taskId, active)
+      starting.delete(taskId)
+      appendProgressEvent(workdir, {
+        type: 'session_created',
+        text: `已新建独立会话 ${handle.sessionId}（cwd=${workdir}）`,
+        data: { sessionId: handle.sessionId, workdir },
+      })
+      await handle.followup(composeTaskMessage(task, { workdir }))
+      if (!actives.has(taskId)) return // 可能已经结算（极快完成）
+      await handle.flush()
+      if (!actives.has(taskId)) return
+      active.phase = 'dispatched'
+      active.progressText = '已投进独立会话，等它开口'
+      writeOutbox(active, true)
+      writeStatusNow(active, 'dispatched')
+      dispatchFailures.delete(taskId)
+      stats.dispatched += 1
+      log(`已为 ${taskId}「${task.title}」新建会话 ${handle.sessionId}（cwd=${workdir}）`)
+    } catch (error) {
+      starting.delete(taskId)
+      if (actives.has(taskId)) return // 期间已经结算，别再改状态
+      const attempts = (dispatchFailures.get(taskId) ?? 0) + 1
+      dispatchFailures.set(taskId, attempts)
+      const reason = `投递失败：${error?.message ?? error}`
+      if (attempts >= maxDispatchAttempts) {
+        failTaskDirect(task, workdir, { error: `${reason}（试了 ${attempts} 次）` })
+        return
+      }
+      const next = readOutbox(taskId) ?? createOutbox(taskId, now(), { protocolVersion: PROTOCOL_VERSION, workdir })
+      next.status = 'queued'
+      next.updatedAt = now()
+      next.progressText = `${reason.slice(0, 120)}（第 ${attempts} 次，稍后重试）`
+      next.error = null
+      next.workdir = workdir
+      next.protocolVersion = PROTOCOL_VERSION
+      try {
+        writeJsonAtomic(outboxFile(taskId), next)
+      } catch (writeError) {
+        log(`写重试 outbox 失败（${taskId}）：${writeError?.message}`)
+      }
+      appendProgressEvent(workdir, { type: 'error', text: `投递失败第 ${attempts}/${maxDispatchAttempts} 次：${reason}` })
+      log(`${taskId} 投递失败第 ${attempts}/${maxDispatchAttempts} 次，退回 queued 重试：${reason}`)
+    }
+  }
+
+  /** 用户随时可撤销：approvals 里 rejected → 中止正在跑的会话（需求书 §3.5 / 验收 F7）。 */
+  function checkCancellations() {
+    for (const active of [...actives.values()]) {
+      const record = readApproval(dirs, active.taskId)
+      if (String(record?.state ?? '') !== 'rejected') continue
+      stats.cancelled += 1
+      try {
+        active.handle?.cancel?.({ kind: 'user' })
+      } catch (error) {
+        log(`中止会话失败（${active.taskId}）：${error?.message}`)
+      }
+      settle(active, {
+        status: 'failed',
+        result: active.lastAssistantText || null,
+        error: 'user_cancel：用户撤销了任务',
+      })
+      log(`任务 ${active.taskId} 被用户撤销 → failed(user_cancel)`)
+    }
+  }
+
+  function ensureInitialized() {
+    if (initialized) return
+    initialized = true
+    if (recoverOrphans) recoverRunningTasks()
+  }
+
+  function findActiveBySession(sessionIdIn) {
+    const sid = String(sessionIdIn ?? '')
+    if (!sid) return null
+    for (const active of actives.values()) if (active.sessionId === sid) return active
+    return null
+  }
+
+  /** 一次心跳：恢复孤儿 / 处理撤销 / 判超时 / 补投到并发上限。 */
+  async function tick() {
+    if (stopped || isKilled()) return { dispatched: false, skipped: 'stopped' }
+    try {
+      ensureInitialized()
+      checkCancellations()
+
+      // 超时 → 中止并标 failed（队列才不会永久堵住）
+      for (const active of [...actives.values()]) {
+        if (staleActiveMs > 0 && now() - active.startedAt > staleActiveMs) {
+          try {
+            active.handle?.cancel?.({ kind: 'timeout' })
+          } catch {
+            /* 中止失败也要结算，否则任务永远 running */
+          }
+          settle(active, {
+            status: 'failed',
+            result: active.lastAssistantText || null,
+            error: `等了 ${Math.round(staleActiveMs / 60000)} 分钟还没等到这一轮结束（可能被中断在别处）。`,
+          })
+        }
+      }
+
+      // 把节流攒下的状态补写一次
+      for (const active of actives.values()) {
+        if (active.pendingStatusWrite) writeStatusThrottled(active)
+        if (active.pendingWrite) writeOutbox(active)
+      }
+
+      markQueued()
+      const started = []
+      while (actives.size + starting.size < Math.max(1, Number(maxConcurrentTasks) || 1)) {
+        const candidate = pickCandidate()
+        if (!candidate) break
+        started.push(candidate)
+        // 先占位，防止同一轮重复挑到同一条
+        starting.add(candidate.task.taskId)
+      }
+      for (const { task, workdir } of started) {
+        starting.delete(task.taskId)
+        await startTask(task, workdir)
+      }
+      return { dispatched: started.length > 0 }
+    } catch (error) {
+      log(`v2 tick 出错：${error?.stack ?? error}`)
+      return { dispatched: false, skipped: 'error' }
+    }
+  }
+
+  /**
+   * 收会话事件。v2 的会话是**一任务一会话**，所以按 sessionId 路由到对应任务。
+   *
+   * @returns {object|null} 结算时的 outbox 快照（只有 turn/end 会返回）
+   */
+  function onEvent(sessionIdIn, event) {
+    if (stopped) return null
+    const active = findActiveBySession(sessionIdIn)
+    if (!active || !event || typeof event !== 'object') return null
+    const data = event.data ?? {}
+
+    if (event.type === 'turn/start') {
+      if (active.turn === null) active.turn = data.turn ?? null
+      active.phase = 'thinking'
+      writeStatusThrottled(active, 'thinking')
+      return null
+    }
+
+    if (event.type === 'turn/end') {
+      if (active.turn === null) return null
+      if (data.turn !== undefined && data.turn !== active.turn) return null
+      const kind = String(data.reason?.kind ?? 'completed')
+      const cut = truncateText(active.lastAssistantText.trim(), maxResultChars)
+      if (kind === 'completed' || kind === 'max-tokens') {
+        if (!String(active.lastAssistantText).trim()) {
+          return settle(active, { status: 'failed', error: '这一轮没有可回传的正文（可能只有工具调用，或在中途停下）' })
+        }
+        return settle(active, { status: 'done', result: active.lastAssistantText })
+      }
+      return settle(active, {
+        status: 'failed',
+        result: cut.text || null,
+        error: `回合结束原因：${kind}（不是正常完成，结果可能不完整）`,
+      })
+    }
+
+    if (event.type === 'user/message') {
+      // 双保险认领：一任务一会话时 turn/start 已经认领；这里只处理 turn 尚未建立的边界
+      if (active.turn !== null) return null
+      if (!isHandoffMessage(event) && !messageTextOf(event).includes(active.taskId)) return null
+      return null
+    }
+
+    if (active.turn === null) return null
+    if (data.turn !== undefined && active.turn !== null && data.turn !== active.turn) return null
+
+    if (event.type === 'assistant/message') {
+      const text = assistantTextOf(event)
+      if (text.trim()) active.lastAssistantText = text
+      return null
+    }
+
+    if (event.type === 'tool/call') {
+      active.steps += 1
+      active.lastTool = String(data.name ?? '') || null
+      active.phase = 'working'
+      active.progressText = progressLine(data.name, data.arguments, active.steps)
+      appendProgressEvent(active.workdir, {
+        type: 'tool/call',
+        tool: active.lastTool,
+        text: active.progressText,
+        data: { step: active.steps },
+      })
+      writeStatusThrottled(active, 'working')
+      return null
+    }
+
+    return null
+  }
+
+  function status() {
+    return {
+      sessionId: '',
+      mode: 'session-per-task',
+      active: null,
+      activeTasks: [...actives.values()].map((active) => ({
+        taskId: active.taskId,
+        title: active.task.title,
+        sessionId: active.sessionId,
+        turn: active.turn,
+        steps: active.steps,
+        workdir: active.workdir,
+        startedAt: active.startedAt,
+      })),
+      maxConcurrentTasks: Math.max(1, Number(maxConcurrentTasks) || 1),
+      fallbackSessionId: String(sessionId ?? ''),
+      stats: { ...stats },
+    }
+  }
+
+  function dispose() {
+    stopped = true
+  }
+
+  return { tick, onEvent, status, dispose, recoverRunningTasks }
 }

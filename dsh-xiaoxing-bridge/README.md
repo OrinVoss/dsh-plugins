@@ -1,138 +1,137 @@
-# dsh-xiaoxing-bridge —— 跨实例任务投递桥（编程助手侧）
+# dsh-xiaoxing-bridge —— 跨实例任务投递桥（编程助手侧 / desktop 实例）
 
-每 3 秒扫一次共享 `inbox/`，把**已批准**的新任务当成一条用户消息投进指定会话；
-再把那个会话的进度和最终答复写进 `outbox/`，让学习监督助手「小星」轮询。
-
-它是 `D:\桌面\编程作品\study-kit\plugins\dsh-xiaoxing-handoff` 的另一半。
-**两个插件必须配同一个 `bridgeDir`**，否则两边都显示"正常工作"，但永远见不到对方。
+小星把干不了的活投过来，这个插件**为每个任务新开一个独立 DSH 会话**（cwd = 任务目录、
+标题 `handoff-<taskId>`），在里面干活；进度/状态/结果写进任务目录，outbox 只留摘要。
+协议 **v2**（需求书 #50，2026-11-08）。
 
 ```
-D:\桌面\自主工作空间\_bridge\
-    inbox\<taskId>.json      小星写，这里读
-    outbox\<taskId>.json     这里写，小星读
-    approvals\<taskId>.json  人批没批（没有 approved 就不投）
+desktop 实例（本插件）                                      study 实例（小星）
+inbox\<taskId>.json ──读── 建会话(cwd=任务目录) ──写──▶ <taskId>\progress.jsonl
+approvals\<taskId>.json ──读── 只投 approved               <taskId>\status.json
+outbox\<taskId>.json ◀──写（摘要，兼容旧读法）              <taskId>\结果.md
 ```
 
-## 它到底做了什么
+小星侧插件在 `D:\桌面\编程作品\study-kit\plugins\dsh-xiaoxing-handoff\`（见那边的 README）。
+**两个插件必须配同一个 `bridgeDir` 和同一个 `workspaceRoot`。**
+
+## 一任务一会话怎么工作
 
 ```
-inbox/<id>.json（approved）
-    │ tick() 每 3 秒
-    ▼
-resolveAgent(sessionId)
-  → agent.followup(createUserMessage({ content, source: { kind: 'handoff' } }))
-  → await ctx.sessions.flush(agent.session)
-    │
-    ├─ ctx.on('session/event')：只认目标会话
-    │     tool/call      → steps++ / lastTool / progressText（节流 ≤ 3 秒一次）
-    │     assistant/message → 记住最后的正文（只认 type==='text'）
-    │     turn/end       → done（或 failed）+ 写最终正文
-    ▼
-outbox/<id>.json
+每 3 秒 tick：
+  ① 撤销检查：approvals 里 rejected 的 active 任务 → agent.cancel + failed(user_cancel)
+  ② 超时检查：跑太久 → 中止 + failed
+  ③ 排队标记：已批准但没轮上的任务 → outbox/status.json = queued
+  ④ 补投：while (在跑的数量 < maxConcurrentTasks) 挑一条已批准任务：
+       createSession({ cwd: <workspaceRoot>/<taskId>, agentPreset })   ← 新会话
+       设标题 handoff-<taskId>、设权限 preset（L1/L2 与 L3 不同）
+       先登记 active，再 followup(任务正文) + flush                    ← 防止事件早到被丢
+  ⑤ 会话事件（按 sessionId 路由到对应任务）：
+       turn/start → phase=thinking
+       tool/call  → steps++、progress.jsonl 追加一行、status.json 节流覆盖写
+       assistant/message → 记最终正文
+       turn/end   → 写 结果.md（全文）→ status.json 终态 → outbox（摘要）
 ```
 
-状态机：`queued → running → done | failed`。
+**并发上限默认 2**：第 3 个任务保持 `queued`，有空位自动接手，**不报错**。
+用户自己的会话完全不参与 —— 不会收到任何任务消息，也不会被注入打断。
 
-**一次只跑一条**：同一个会话里并发两条任务，两边的文字会缠在一起，
-"最终答复"到底是谁的也说不清。排在后面的保持 `queued`。
+## 权限 preset（需求书 §3.4：必须显式设置）
 
-**认领回合**：目标会话是用户正在用的会话，我们投进去的消息可能被 step 边界捞进
-"当前开着的回合"，也可能等下一回合。所以靠"哪条 `source.kind === 'handoff'` 的
-用户消息出现在哪个回合"来认领，**不按 turn/end 硬判** —— 否则会把用户自己那轮的
-回答当成任务结果回传（`test-bridge.mjs` 里有正反两个用例）。
+| 任务风险 | 权限 preset | 效果 |
+|---|---|---|
+| L1/L2 | `taskPermissionPreset`（默认 `danger-full-access`） | 沙箱全开 + approval=never。任务级审批已经做过，工具级不再逐个弹批（避免双重审批疲劳） |
+| L3 | `highRiskPermissionPreset`（默认 `workspace-write`） | 沙箱收窄 + approval=ask。**保留工具级审批（双保险）** |
 
-## 装法（本机已完成，这里是给以后重装用的）
+- 设的是 DSH 官方**权限预设**（`permissionPresets.set(session, name)`），不是 agent preset；
+- **agent preset** 是另一件事（工具面），由 `agentPreset` 显式传（默认 `standard` ——
+  读 `app.asar` 核实桌面实例默认值，2026-11-08）；
+- 权限 preset 服务不可用时退回只设 approval 策略（`lowRiskApprovalPolicy` / `highRiskApprovalPolicy`）；
+- 设置失败只记日志，继续用实例默认 —— 不让任务因为预设名写错而卡死。
 
-和其它自研插件一样：源码在 `~/.dsh/plugins/<包名>`，profile 里用 `link:` 依赖 +
-`dsh.profile.bundles` 列出包名 + `node_modules` 里的 Junction。
+## 进度 / 状态 / 结果三件套
 
-```powershell
-# 1) 源码目录（就是这个目录）
-C:\Users\17040\.dsh\plugins\dsh-xiaoxing-bridge\
+| 文件 | 写法 | 内容 |
+|---|---|---|
+| `progress.jsonl` | **append-only**，不节流 | `{ts,type,tool?,text?,data?}`；`type ∈ {session_created,task_start,tool/call,phase,error,done}` |
+| `status.json` | 覆盖写，节流 `throttleMs` | `{taskId,status,phase,steps,lastTool,updatedAt,error,artifactsCount,sessionId}` |
+| `结果.md` | 覆盖写，**不截断** | turn/end 时的最终助手正文（失败也保留已产出的正文） |
 
-# 2) profile 的 package.json：dependencies 里加
-"dsh-xiaoxing-bridge": "link:C:/Users/17040/.dsh/plugins/dsh-xiaoxing-bridge"
+`outbox\<taskId>.json` 继续写（v1 的 8 个字段不变 + `protocolVersion/workdir/artifactsCount`），
+`result` 是**摘要**（`maxResultChars`），真正的全文在 `结果.md`。
 
-# 3) 同一个文件的 dsh.profile.bundles 里加
-"dsh-xiaoxing-bridge"
+**交付物** = 任务目录里除 `任务.md / progress.jsonl / status.json / 结果.md` 之外的所有文件；
+`status.json.artifactsCount` 给数量。小星侧会列出清单（不必读 result 字段）。
 
-# 4) node_modules 里的 Junction
-New-Item -ItemType Junction `
-  -Path  C:\Users\17040\.dsh\profiles\desktop\node_modules\dsh-xiaoxing-bridge `
-  -Target C:\Users\17040\.dsh\plugins\dsh-xiaoxing-bridge
+## 撤销 / 超时 / 重启（不许静默失踪）
+
+| 场景 | 行为 |
+|---|---|
+| 用户撤销（小星调 `request_help_approve({approved:false})`） | 下一轮 tick 发现 `approvals.state=rejected` → `agent.cancel({kind:'user'})` → `status=failed`、`error` 里带 `user_cancel`；排队中的不投 |
+| 任务卡太久（`staleActiveMs`，默认 30 分钟） | 中止 + `failed`，把并发位让出来 |
+| **桥在任务进行中重启/退出** | 启动时扫任务目录，`status.json.status=running` 的任务 → `failed`、`error` 带 `bridge_restart`，并追加 progress 错误行、outbox 同步 failed（验收 G7：**不许静默失踪**） |
+| 建会话/投递失败 | 退回 `queued` 重试（`maxDispatchAttempts`，默认 3 次），连续失败才判 failed |
+
+## 回滚：`sessionPerTask: false`
+
+改一个开关就回到旧行为（固定 `sessionId`、单任务串行、只写 outbox）——
+代码路径就是原来的 `createRunner`，与 v1 完全一致（`test-e2e.mjs` 第五段实测）。
+
+```yaml
+sessionPerTask: false
+sessionId: 'session-331d9500-d50b-489c-8fec-e367cd210377'
 ```
 
-profile 的 `cordis.patch.yml` **不用改** —— 加载行（含 config）由本包的
-`cordis.patch.yml` 自己声明（和 `dsh-memory` / `dsh-style-extras` 同一套做法）。
-同一 id 在 profile 里再 insert 一次会加载两遍。
-
-> ⚠️ **改完要重启 desktop 实例才生效**（宿主半边不随客户端热更）。
-> 插件的代码/配置**不会**自己去重启任何实例 —— 重启会把用户从当前会话踢下去，
-> 得由他自己挑时机。
+旧任务（inbox 没有 `workdir`、没有任务目录）在 v2 模式下也会被接手：按
+`<workspaceRoot>/<taskId>` 推出任务目录再跑；已经做完的 v1 任务继续走 outbox 读结果（不迁移）。
 
 ## 配置（`cordis.patch.yml`）
 
 | 键 | 说明 |
 |---|---|
-| `bridgeDir` | 共享目录（**必须和小星侧一致**）。空 = 不启动 |
-| `sessionId` | 投给哪个会话。**空 = 不启动**（静默不投是最糟的失败方式） |
-| `pollIntervalMs` | 扫 inbox 间隔（默认 3000） |
-| `throttleMs` | outbox 写盘节流（默认 3000，**0 = 关节流**，只建议调试） |
-| `requireApproval` | 没有 approved 记录就不投（默认 true）。**别关** |
-| `maxResultChars` | 回传正文上限（默认 8000） |
-| `staleActiveMs` | 一条任务卡多久标 failed、把队列放行（默认 30 分钟；0 = 不判） |
-| `maxDispatchAttempts` | 投递失败重试几次（默认 3；失败会先退回 `queued`，不谎报任务失败） |
-| `logFile` | 日志 |
-| `heartbeatFile` / `heartbeatIntervalMs` | 心跳（"我还活着 + 在跑哪条"，排障第一现场） |
-| `killSwitchFile` | 文件存在 = 不投递（删掉即恢复，不用重启） |
+| `bridgeDir` | 共享目录。**必须和小星侧配成同一个**。空 = 插件不启动 |
+| `sessionPerTask` | `true` = 一任务一会话（默认）；`false` = 旧行为（回滚开关） |
+| `workspaceRoot` | 任务目录父目录。**必须和小星侧配成同一个**。空 = 取 `bridgeDir` 上一级并打日志 |
+| `maxConcurrentTasks` | 同时最多跑几个任务会话（默认 2）；多出来的 `queued` |
+| `agentPreset` | 新会话的 agent preset（工具面），默认 `standard` |
+| `taskPermissionPreset` | L1/L2 的权限 preset（默认 `danger-full-access`） |
+| `highRiskPermissionPreset` | L3 的权限 preset（默认 `workspace-write`，保留工具级审批） |
+| `lowRiskApprovalPolicy` / `highRiskApprovalPolicy` | 权限 preset 服务不可用时的兜底（`never`/`ask`/空=不动） |
+| `sessionTitlePrefix` | 会话标题前缀（默认 `handoff-`） |
+| `sessionId` | **仅 v1 回滚模式**用：投给哪个固定会话 |
+| `pollIntervalMs` | 扫 inbox 的间隔（默认 3000） |
+| `throttleMs` | outbox / status.json 写盘节流（默认 3000）；progress.jsonl 不节流 |
+| `requireApproval` | 没有 `approved` 批准记录就不投（默认 true，**别关**） |
+| `maxResultChars` | outbox 摘要上限（默认 8000）；`结果.md` 不受限 |
+| `staleActiveMs` | 卡多久算超时（默认 1800000；`0` = 不判） |
+| `maxDispatchAttempts` | 建会话失败重试次数（默认 3） |
+| `logFile` / `heartbeatFile` / `heartbeatIntervalMs` / `killSwitchFile` | 日志 / 心跳 / 停开关（文件存在 = 不投递） |
 
-## 测试
+## 心跳里能看到什么
 
-三份，都是零依赖、不需要 DSH、不需要另一个实例：
-
-```powershell
-cd C:\Users\17040\.dsh\plugins\dsh-xiaoxing-bridge
-
-node test-bridge.mjs   # 纯逻辑：66 项（假目录 + 假时钟 + 假事件流）
-node test-e2e.mjs      # 端到端：39 项（两个真 host.js 对跑，临时目录里造总线）
-```
-
-`test-e2e.mjs` 需要小星侧插件在场，默认找
-`D:\桌面\编程作品\study-kit\plugins\dsh-xiaoxing-handoff`；
-换位置就设 `HANDOFF_PLUGIN_DIR`。找不到会**明确跳过**（跳过不算通过）。
-
-`test-e2e.mjs` 会把两个插件复制到临时目录，并塞一个只有一行
-`createUserMessage` 的 `@deepseek-ai/dsh-llm` 桩 —— 绝不往真插件目录里放 `node_modules`。
-
-## 故障排查
-
-```
-① 心跳：C:\Users\17040\.dsh\logs\handoff-bridge.heartbeat
-    不存在 → 插件没加载（或 profile 没重启）
-    很旧   → 进程在但 tick 卡住（看日志）
-    内容里 active=null 且 stats 全 0 → 加载了但没扫到任务（先看 bridgeDir 对不对）
-② 日志：C:\Users\17040\.dsh\logs\handoff-bridge.log
-    "没配 bridgeDir / sessionId" → 配置没生效
-    "投递失败" → resolveAgent 没给出 agent（会话 id 拼错？会话被删？）
-③ inbox 有文件但一直 queued？
-    approvals/<id>.json 是 approved 吗？（pending = 小星还没拿到人的批准，正常的）
-④ outbox 一直是 running？
-    目标会话那一轮还没结束。日志里有"发现孤儿任务"= 上次进程跑到一半被重启了。
-⑤ 会话里看不到任务消息？
-    看 `~/.dsh` 的实例日志有没有插件加载失败（本文件第一行会打"跨实例桥起来了"）。
-```
+`heartbeatFile` 每 30 秒写一次：协议版本、是否一任务一会话、**当前在跑的任务列表**
+（taskId/title/sessionId/turn/steps/workdir/startedAt）、并发上限、统计（dispatched/done/failed/cancelled）。
+排障第一现场就是它。
 
 ## 已知边界（诚实清单）
 
-1. **没在真实 desktop 实例上跑过**：本次交付只做到"代码 + 离线测试 + 装进 profile"，
-   需要用户重启 desktop 实例后才真正生效。
-2. **一次只跑一条**（上面解释过）。
-3. **`turn/end` 的失败判据**：`reason.kind` 是 `completed` / `max-tokens` 算 done；
-   `aborted` / `interrupted` / `blocked` / `error` 算 failed（**不谎报完成**），
-   已产出的正文仍会带回去。
-4. **只认 `type === 'text'` 的正文**：`reasoning` 片段不当作结果
-   （手机通道 2026-10-22 踩过，这里照抄修好的判据）。
-5. **重启即中断**：插件启动时会把上一次遗留的 `running` 标成 `failed`
-   （"桥在任务进行中重启/退出"），让小星知道要重投，而不是干等。
-6. **不带鉴权**：总线是两个实例本机共享目录，任何能写 `_bridge/inbox` 的进程都能塞任务。
-   只在本机可信环境下用。
+1. **需要重启 desktop 实例才生效**：宿主插件不热更；重启会把用户从当前会话踢下去，
+   所以时机由用户决定（交付说明里写重启窗口）。
+2. **L3 的 `workspace-write` 沙箱**以 DSH 进程的 cwd 为 workspace 根；任务目录若不在该根下，
+   写文件可能被沙箱拦住 → 需要用户批准提权。这正是"双保险"的本意，但会让 L3 任务多一步人工确认。
+3. **`agent.cancel()` 没有"继续"语义**：撤销 = 这一轮作废，要重试只能重投。
+4. **会话不删除**：任务结束后会话保留（标题仍是 `handoff-<taskId>`），归档标记写进
+   `status.json`/outbox（`done/failed`），GUI 里会逐步堆积 —— 清理脚本按配置另做（默认手动）。
+5. **`结果.md` 只来自"最终助手正文"**：如果模型最后一条消息只有工具调用没有正文，任务会标 failed
+   （而不是谎报完成）。
+6. **未在本机真实例上做最终联调**：本次交付包含代码 + 离线测试（纯逻辑 109 项 + 端到端 88 项），
+   两个实例都需要重启后才加载新代码（`test-e2e.mjs` 用假 ctx 跑的是真 `host.js` 接线）。
+
+## 停用 / 回滚
+
+```powershell
+# 秒级停投递（任务仍可登记）
+New-Item C:\Users\17040\.dsh\logs\handoff-bridge.off
+Remove-Item C:\Users\17040\.dsh\logs\handoff-bridge.off
+
+# 回滚到旧行为：cordis.patch.yml 里 sessionPerTask: false + sessionId 填好，重启 desktop 实例
+```
