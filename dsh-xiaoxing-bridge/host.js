@@ -71,7 +71,7 @@ export const name = 'xiaoxing-bridge'
  * 写错时插件照样加载、定时器照跑，但一碰 `ctx.sessionController` 就抛
  * `cannot get property "sessionController" without inject`。
  */
-export const inject = ['sessionController', 'sessions']
+export const inject = ['sessionController', 'sessions', 'workspaceRegistry']
 
 /** 默认配置。**路径不给默认值**，全部由 cordis.patch.yml 给。 */
 const DEFAULTS = {
