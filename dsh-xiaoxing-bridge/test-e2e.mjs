@@ -109,7 +109,8 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
   const presets = []    // permissionPresets.set 记录
   const flushes = []
   const agents = new Map()
-  const workspaceSessions = []   // attachSession 记录（2026-11-08 归组）
+  const workspaceSessions = []   // attachSession 记录（历史：归组方案已弃用）
+  const archivedSessions = []    // archiveSession 记录（2026-11-08 终态归档）
   const workspaces = []
   let workspaceCounter = 0
   let counter = 0
@@ -156,6 +157,9 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
             workspaceSessions.push({ workspaceId: id, path: row.path, sessionId })
           },
         }
+      },
+      async archiveSession(sessionId) {
+        archivedSessions.push(sessionId)
       },
     },
     sessionController: {
@@ -222,7 +226,7 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
     for (const handler of handlers) handler({ id: sessionId }, event)
   }
 
-  return { ctx, tools, disposers, handlers, injected, created, titles, presets, flushes, agents, workspaceSessions, workspaces, emit }
+  return { ctx, tools, disposers, handlers, injected, created, titles, presets, flushes, agents, workspaceSessions, archivedSessions, workspaces, emit }
 }
 
 function disposeAll(env) {
@@ -353,7 +357,7 @@ try {
     agentPreset: 'standard',
     taskPermissionPreset: 'danger-full-access',
     highRiskPermissionPreset: 'workspace-write',
-    sessionGroupWorkspace: workspace,
+    archiveSessionOnDone: true,
     pollIntervalMs: 40,
     throttleMs: 0,
     requireApproval: true,
@@ -407,8 +411,7 @@ try {
   check('★ 新会话标题是 handoff-<taskId>', desktop.titles.length === 2 && desktop.titles.every((row) => /^handoff-task_/.test(row.title)))
   check('★ 新会话权限 preset 显式设了（L1/L2 = danger-full-access）',
     desktop.presets.length === 2 && desktop.presets.every((row) => row.preset === 'danger-full-access'))
-  check('★ 任务会话归入专用工作区（不再进「未分组」）',
-    desktop.workspaceSessions.length === 2 && desktop.workspaceSessions.every((row) => row.path === workspace))
+
 
   // 投进会话的正文：带 taskId、工作目录、source.kind=handoff
   const firstCreated = desktop.created[0]
@@ -445,6 +448,8 @@ try {
   desktop.emit(session1, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   await until(() => readJson(join(taskDir1, 'status.json'))?.status === 'done')
   check('★ status.json 终态 done', readJson(join(taskDir1, 'status.json'))?.status === 'done')
+  check('★ 任务终态会话自动归档（不再进「未分组」）',
+    await until(() => desktop.archivedSessions.length >= 1, { timeoutMs: 3000 }))
   check('★ 结果.md 正文不截断（头尾都在）', readText(join(taskDir1, '结果.md')).includes('三章 + 20 道自测题') && readText(join(taskDir1, '结果.md')).includes('结尾-END'))
   check('结果.md 不含 reasoning 片段', !readText(join(taskDir1, '结果.md')).includes('内心独白'))
   check('★ status.json 带 artifactsCount（协议文件不算）', readJson(join(taskDir1, 'status.json'))?.artifactsCount === 2)

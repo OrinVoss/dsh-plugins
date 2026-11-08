@@ -30,9 +30,11 @@
         # **必须和小星侧配的 workspaceRoot 是同一个**，否则两边算出的目录不是同一个。
         workspaceRoot: 'D:\桌面\自主工作空间'
 
-        # 任务会话归组（2026-11-08 用户决定）：任务会话 attach 到这个目录对应的工作区，
-        # GUI 侧栏里显示为「跨实例任务」分组，而不是挤在「未分组」里。空 = 不归组。
-        sessionGroupWorkspace: 'D:\桌面\自主工作空间'
+        # 任务会话归档（2026-11-08 用户决定）：任务跑到终态就把任务会话归档，
+        # 不再出现在 GUI 侧栏「未分组」里（结果都在任务目录：结果.md + 产物）。
+        # 为什么不是归入共享分组：DSH 工作区要求会话 cwd 恰好等于工作区目录，
+        # 和「一任务一子目录」冲突（真机实测 its cwd resolves to …\task_xxx）。
+        archiveSessionOnDone: true
 
         # 同时最多跑几个任务会话（默认 2）。多出来的保持 queued，不报错。
         maxConcurrentTasks: 2

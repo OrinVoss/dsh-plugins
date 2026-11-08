@@ -281,7 +281,6 @@ export function apply(ctx, rawConfig) {
     }
     applySessionTitle(agent, task.taskId)
     applyTaskPermission(agent, task.risk)
-    await attachToTaskGroup(sessionId, task.taskId)
     log(`为 ${task.taskId} 新建会话 ${sessionId}（cwd=${workdir}，agentPreset=${agentPreset || '（实例默认）'}）`)
     return {
       sessionId,
@@ -301,40 +300,31 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
-   * 把任务会话归入专用工作区分组（2026-11-08 用户决定）。
+   * 任务终结后归档任务会话（2026-11-08 用户决定）。
    *
-   * 为什么需要：程序化新建的会话没有绑定工作区，会出现在 GUI 侧栏的「未分组」里，
-   * 几条任务跑完就把用户的主列表挤乱。用户选了「放进专用分组『跨实例任务』」。
+   * 背景：DSH 的硬约束是「一个工作区只能接收 cwd 恰好等于该目录的会话」
+   * （`dsh-workspace`：`if (cwd !== this.record.path) throw`），所以
+   * 「一任务一子目录 cwd」和「都归入共享分组」天生冲突（真机日志已证实）。
+   * 用户改选：**任务结束就归档** —— 会话从「未分组」消失，结果都在任务目录里。
    *
-   * 做法：workspaceRegistry 是按**目录路径**建工作区的 —— 给任务根目录
-   * （`D:\桌面\自主工作空间`）建一个工作区，再把每个任务会话 attach 进去。
-   * 失败只记日志、不影响任务（分组是体验问题，不是投递的正确性）。
+   * 归档失败只记日志、不影响任务（体验问题，不是投递正确性）。
    */
-  async function attachToTaskGroup(sessionId, taskId) {
-    const groupPath = String(config.sessionGroupWorkspace ?? '').trim()
-    if (!groupPath) return false
+  const archivedSessions = new Set()
+  async function archiveTaskSession(sessionId, taskId) {
+    if (!sessionId || config.archiveSessionOnDone === false) return false
+    if (archivedSessions.has(sessionId)) return false
     const registry = ctx.workspaceRegistry
-    if (!registry?.list || !registry?.create) {
-      log(`没有 workspaceRegistry 服务 —— 任务会话 ${taskId} 没归组（不影响任务）`)
+    if (typeof registry?.archiveSession !== 'function') {
+      log(`没有 workspaceRegistry.archiveSession —— ${taskId} 的会话没归档（不影响任务）`)
       return false
     }
     try {
-      const workspaces = typeof registry.list === 'function' ? registry.list() ?? [] : []
-      let workspace = workspaces.find((item) => String(item?.path ?? '') === groupPath)
-      if (!workspace) {
-        workspace = await registry.create(groupPath)
-        log(`建任务分组工作区：${groupPath}（${workspace?.id ?? '?'}）`)
-      }
-      const full = registry.get?.(workspace?.id) ?? workspace
-      if (typeof full?.attachSession !== 'function') {
-        log(`工作区对象没有 attachSession —— ${taskId} 没归组（不影响任务）`)
-        return false
-      }
-      await full.attachSession(sessionId)
-      log(`任务会话 ${taskId} 归入工作区「${groupPath}」`)
+      await registry.archiveSession(sessionId)
+      archivedSessions.add(sessionId)
+      log(`任务会话已归档：${taskId}（${sessionId}）`)
       return true
     } catch (error) {
-      log(`归组失败（${taskId}）：${error?.message} —— 不影响任务`)
+      log(`归档任务会话失败（${taskId}）：${error?.message} —— 不影响任务`)
       return false
     }
   }
@@ -436,7 +426,13 @@ export function apply(ctx, rawConfig) {
   const disposeEvents = ctx.on('session/event', (session, event) => {
     try {
       const snapshot = runner.onEvent(session?.id, event)
-      if (snapshot) beat()
+      if (snapshot) {
+        beat()
+        // 结算快照 = 任务终态 → 归档任务会话（2026-11-08 用户决定）
+        // ⚠️ 结算 outbox 快照里可能没 sessionId（outbox 字段不含它）→ 用事件自带的 session.id
+        const settledSessionId = snapshot.sessionId ?? session?.id
+        if (settledSessionId) archiveTaskSession(settledSessionId, snapshot.taskId ?? '').catch(() => {})
+      }
     } catch (error) {
       log(`处理会话事件出错（${event?.type}）：${error?.message}`)
     }
