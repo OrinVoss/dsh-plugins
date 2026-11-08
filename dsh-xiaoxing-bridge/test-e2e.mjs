@@ -120,8 +120,12 @@ function makeCtx({ sessionPrefix = 'session' } = {}) {
     const agent = {
       session: { id: sessionId, header: { id: sessionId } },
       cancelled: null,
+      steered: [], // 2026-11-08 #86：补充消息走 agent.steer（当轮下一步生效）
       followup(message) {
         injected.push({ sessionId, message })
+      },
+      steer(message) {
+        agent.steered.push({ sessionId, message })
       },
       cancel(cause) {
         agent.cancelled = cause
@@ -375,7 +379,8 @@ try {
     heartbeatFile: join(r1, 'desktop.heartbeat'),
   })
 
-  check('小星侧注册了 3 个工具', ['request_help', 'request_help_approve', 'request_help_status'].every((n) => study.tools.has(n)))
+  check('小星侧注册了 4 个工具（含 #86 的 request_help_control）',
+    ['request_help', 'request_help_approve', 'request_help_status', 'request_help_control'].every((n) => study.tools.has(n)))
   check('桌面侧订阅了 session/event', desktop.handlers.length >= 1) // 2026-11-08 起还有 approval/request 监听
 
   const requestHelp = study.tools.get('request_help')
@@ -733,6 +738,134 @@ try {
   disposeAll(desktop)
 } catch (error) {
   check(`第五段跑挂了：${error?.stack ?? error}`, false)
+}
+
+// ════════════════════════════════════════════════════════════════════════
+// 第六段：全流程控制「投递 → running → pause → paused（不归档）→ continue
+//        → 重新 running → note(steer) → done → 归档」（2026-11-08 #86）
+// ════════════════════════════════════════════════════════════════════════
+try {
+  process.stdout.write('── 全流程控制：pause / continue / note / done 归档\n')
+  const r6 = join(root, 'control')
+  const bridgeDir = join(r6, '_bridge')
+  const workspace = join(r6, 'workspace')
+  const study = makeCtx()
+  const desktop = makeCtx()
+  studyHost.apply(study.ctx, {
+    bridgeDir, workspaceRoot: workspace, sessionId: STUDY_SID, pollIntervalMs: 40,
+    injectCooldownMs: 0, stateFile: join(r6, 'study-state.json'), logFile: join(r6, 'study.log'),
+  })
+  desktopHost.apply(desktop.ctx, {
+    bridgeDir, workspaceRoot: workspace, sessionPerTask: true, maxConcurrentTasks: 1,
+    pollIntervalMs: 40, throttleMs: 0, requireApproval: true,
+    archiveSessionOnDone: true, logFile: join(r6, 'desktop.log'),
+    heartbeatFile: join(r6, 'desktop.heartbeat'), heartbeatIntervalMs: 60_000,
+  })
+
+  const requestHelp = study.tools.get('request_help')
+  const control = study.tools.get('request_help_control')
+  const statusTool = study.tools.get('request_help_status')
+  check('★ 小星侧真的注册了 request_help_control（不是只在源码里）', Boolean(control))
+
+  const made = await requestHelp.execute(
+    {
+      title: '会被暂停再继续的任务',
+      why: '测试 #86 全流程控制',
+      what: '读取资料，整理成三章 markdown（只读分析）',
+      deliverable: 'markdown，写在任务目录里',
+      deadline: '',
+    },
+    { agent: { session: { header: { id: STUDY_SID } } } },
+  )
+  const taskId = taskIdOf(made.text)
+  const taskDir = join(workspace, taskId)
+  check('任务已投递并登记', Boolean(taskId))
+
+  const started = await until(() => desktop.created.length === 1, { timeoutMs: 6000 })
+  const sessionId = desktop.created[0]?.sessionId
+  check('任务开了独立会话', started && Boolean(sessionId))
+  desktop.emit(sessionId, { type: 'turn/start', data: { turn: 1 } })
+  desktop.emit(sessionId, { type: 'tool/call', data: { turn: 1, name: 'read', arguments: { file_path: '资料.md' } } })
+  await until(() => readJson(join(taskDir, 'status.json'))?.status === 'running')
+
+  // ── pause ──────────────────────────────────────────────────────
+  const pauseResult = await control.execute({ taskId, action: 'pause' }, {})
+  check('pause 返回文本说明 ≤3 秒生效', pauseResult.text.includes('3 秒'))
+  const pausedOk = await until(() => readJson(join(taskDir, 'status.json'))?.status === 'paused', { timeoutMs: 6000 })
+  const pausedSnap = readJson(join(taskDir, 'status.json'))
+  check('★ 全链路：pause → status.json = paused', pausedOk)
+  check('★ paused 不是 failed（error 为 null、原因不是 user_cancel）',
+    pausedSnap?.error === null && !String(pausedSnap?.error ?? '').includes('user_cancel'))
+  check('★ 桥侧真的调了 agent.cancel({kind:"user"})', desktop.agents.get(sessionId)?.cancelled?.kind === 'user')
+  check('★ paused 时任务会话**没有**被归档（还能继续）', !desktop.archivedSessions.includes(sessionId))
+  check('★ progress.jsonl 追加 paused 事件（只增不改）', readText(join(taskDir, 'progress.jsonl')).includes('"paused"'))
+  const pausedDetail = (await statusTool.execute({ taskId }, {})).text
+  check('★ request_help_status 显示 paused 且提示"能继续"',
+    pausedDetail.includes('paused') && pausedDetail.includes('已暂停') && pausedDetail.includes('继续'))
+  check('★ request_help_status 显示 attempt', /第 \d+ 次/.test(pausedDetail))
+
+  // ── continue ───────────────────────────────────────────────────
+  const continueResult = await control.execute({ taskId, action: 'continue', message: '接着把第三章写完' }, {})
+  check('continue 返回文本说明会重新变 running', continueResult.text.includes('running'))
+  const runningAgain = await until(() => readJson(join(taskDir, 'status.json'))?.status === 'running', { timeoutMs: 6000 })
+  check('★ 全链路：continue → 重新 running', runningAgain)
+  const continuedMsg = desktop.injected
+    .map((row) => String(row.message?.content?.[0]?.text ?? ''))
+    .find((text) => text.startsWith('继续：'))
+  check('★ continue 把「继续：…」投回**原任务会话**', Boolean(continuedMsg) && continuedMsg.includes('第三章'))
+  check('★ continue 没有新建第二个会话（不是重投任务）', desktop.created.length === 1)
+  check('★ progress.jsonl 追加 continued 事件', readText(join(taskDir, 'progress.jsonl')).includes('"continued"'))
+  check('★ status.json 记 attempt=2（跨轮次可追溯）', readJson(join(taskDir, 'status.json'))?.attempt === 2)
+
+  // ── note（running → steer） ────────────────────────────────────
+  const noteResult = await control.execute({ taskId, action: 'note', message: '图表也画一版' }, {})
+  check('note 返回文本说明"当轮下一步生效"', noteResult.text.includes('下一步'))
+  const steeredOk = await until(
+    () => (desktop.agents.get(sessionId)?.steered ?? []).some((row) => String(row.message?.content?.[0]?.text ?? '').includes('图表')),
+    { timeoutMs: 6000 },
+  )
+  check('★ note（running）走 agent.steer：当轮生效、不打断', steeredOk)
+  check('★ progress.jsonl 追加 note_injected 事件', readText(join(taskDir, 'progress.jsonl')).includes('"note_injected"'))
+
+  // ── 续上之后的事件必须还能路由回来，最后 done → 归档 ────────────
+  desktop.emit(sessionId, { type: 'turn/start', data: { turn: 2 } })
+  desktop.emit(sessionId, { type: 'tool/call', data: { turn: 2, name: 'write', arguments: { file_path: 'ch3.md' } } })
+  const routed = await until(() => readJson(join(taskDir, 'status.json'))?.steps === 1, { timeoutMs: 3000 })
+  check('★ 续上后的 tool/call 仍写进任务进度（没有静默丢事件）', routed)
+  writeArtifact(taskDir, 'ch3.md', '# 第三章')
+  desktop.emit(sessionId, {
+    type: 'assistant/message',
+    data: { turn: 2, message: { content: [{ type: 'reasoning', text: '内心独白' }, { type: 'text', text: '第三章 + 图表都做完了' }] } },
+  })
+  desktop.emit(sessionId, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } })
+  const doneOk = await until(() => readJson(join(taskDir, 'status.json'))?.status === 'done', { timeoutMs: 6000 })
+  check('★ 全链路：done', doneOk)
+  check('★ done 才归档任务会话（此时才归档）',
+    await until(() => desktop.archivedSessions.includes(sessionId), { timeoutMs: 3000 }))
+  check('归档只发生一次', desktop.archivedSessions.filter((id) => id === sessionId).length === 1)
+  check('★ done 写 结果.md（不截断）', readText(join(taskDir, '结果.md')).includes('第三章 + 图表都做完了'))
+  check('结果.md 不含 reasoning 片段', !readText(join(taskDir, '结果.md')).includes('内心独白'))
+  check('★ status.json 终态 done 且 attempt=2',
+    readJson(join(taskDir, 'status.json'))?.status === 'done' && readJson(join(taskDir, 'status.json'))?.attempt === 2)
+  const sawDoneInjection = await until(
+    () => study.injected.some((row) => String(row.message?.content?.[0]?.text ?? '').includes('状态：done')),
+    { timeoutMs: 6000 },
+  )
+  const doneInjection = study.injected.map((row) => String(row.message?.content?.[0]?.text ?? '')).find((text) => text.includes('状态：done')) ?? ''
+  check('★ 小星侧收到 done 终态注入（结果全文）', sawDoneInjection && doneInjection.includes('图表都做完了'))
+
+  // done 之后不能再补充消息（用户搁置的那条：不实现，而且要让"没生效"可观测）
+  await control.execute({ taskId, action: 'note', message: '再补一句' }, {})
+  await sleep(400)
+  check('★ done 之后 note 不会重开任务（note_injected 仍只有 1 条）',
+    readText(join(taskDir, 'progress.jsonl')).split('"note_injected"').length - 1 === 1)
+  check('done 之后 note 没有改变状态（仍是 done、没有新会话）',
+    readJson(join(taskDir, 'status.json'))?.status === 'done' && desktop.created.length === 1)
+
+  disposeAll(study)
+  disposeAll(desktop)
+} catch (error) {
+  check(`第六段跑挂了：${error?.stack ?? error}`, false)
 }
 
 function writeJsonAtomicForTest(file, value) {

@@ -65,6 +65,18 @@ export const TASK_ID_RE = /^task_[0-9a-z]+(?:-[0-9a-z]+)*$/
 /** 终态。 */
 export const TERMINAL_STATUSES = new Set(['done', 'failed'])
 
+/**
+ * 暂停态（2026-11-08 #86 用户定语义）。
+ *
+ * **不是终态**：`paused` 的会话保留、不归档，随时可以 `continue` 回到 running。
+ * 所以它不进 `TERMINAL_STATUSES` —— 那会让小星侧把它当结果收尾、
+ * 也会让桥把它当成"这条任务已经结束"而拒绝再接手。
+ */
+export const PAUSED_STATUS = 'paused'
+
+/** 控制指令的三种动作（与小星侧 `CONTROL_ACTIONS` 逐字一致）。 */
+export const CONTROL_ACTIONS = ['pause', 'continue', 'note']
+
 /** 共享总线的目录布局（必须与小星侧 `pathsOf` 一致）。 */
 export function pathsOf(bridgeDir) {
   const root = String(bridgeDir ?? '').trim()
@@ -75,12 +87,14 @@ export function pathsOf(bridgeDir) {
     approvalsDir: join(root, 'approvals'),
     // 桥自己的状态（v2：孤儿任务清单 / 启动恢复用）。小星侧也有 state/，各写各的文件。
     stateDir: join(root, 'state'),
+    // 任务控制指令：小星写（pause/continue/note），桥侧 tick 扫。两侧必须同一路径。
+    controlsDir: join(root, 'controls'),
   }
 }
 
 /** 建目录（inbox 由对面写，outbox/approvals 由这边写；都建齐免得互相等）。 */
 export function ensureDirs(dirs) {
-  for (const dir of [dirs.inboxDir, dirs.outboxDir, dirs.approvalsDir, dirs.stateDir].filter(Boolean)) {
+  for (const dir of [dirs.inboxDir, dirs.outboxDir, dirs.approvalsDir, dirs.stateDir, dirs.controlsDir].filter(Boolean)) {
     mkdirSync(dir, { recursive: true })
   }
 }
@@ -127,6 +141,45 @@ function listTaskIds(dir) {
   } catch {
     return []
   }
+}
+
+/**
+ * 列出待执行的控制指令（`controls/<taskId>-<ts>.json`，小星写、桥执行）。
+ *
+ * 为什么不复用 `listTaskIds`：控制文件名是 `<taskId>-<时间戳>`，
+ * 而 taskId 本身允许带 `-` 分段，**没法从文件名反解**出 taskId
+ * （`task_1-2-3` 会不会是两个数字组成的 ts？）。所以以文件里的 `taskId` 字段为准，
+ * 文件名只当唯一标识。坏文件跳过，一条写歪的指令不该让整个 tick 停下。
+ *
+ * @returns {Array<{file: string, name: string, taskId: string, action: string, message: string, requestedAt: number, value: object}>}
+ */
+export function listControlCommands(controlsDir) {
+  const dir = String(controlsDir ?? '').trim()
+  if (!dir) return []
+  let names = []
+  try {
+    names = readdirSync(dir).filter((name) => name.endsWith('.json')).sort()
+  } catch {
+    return []
+  }
+  const out = []
+  for (const name of names) {
+    const read = readJsonFile(join(dir, name))
+    if (!read.ok || !read.value || typeof read.value !== 'object') continue
+    const taskId = String(read.value.taskId ?? '').trim()
+    const action = String(read.value.action ?? '').trim().toLowerCase()
+    if (!TASK_ID_RE.test(taskId) || !CONTROL_ACTIONS.includes(action)) continue
+    out.push({
+      file: join(dir, name),
+      name,
+      taskId,
+      action,
+      message: String(read.value.message ?? '').trim(),
+      requestedAt: Number(read.value.requestedAt) || 0,
+      value: read.value,
+    })
+  }
+  return out
 }
 
 /**
@@ -841,9 +894,22 @@ export function createTaskRunner(options) {
   const actives = new Map()
   const starting = new Set()
   const dispatchFailures = new Map()
-  const stats = { dispatched: 0, done: 0, failed: 0, approvalsPending: 0, skipped: 0, cancelled: 0 }
+  const stats = { dispatched: 0, done: 0, failed: 0, approvalsPending: 0, skipped: 0, cancelled: 0, paused: 0, resumed: 0, notes: 0 }
   let stopped = false
   let initialized = false
+
+  /**
+   * 这条任务算第几次尝试（`status.json.attempt`）。
+   *
+   * 为什么要有它：`paused` / `failed` 的会话保留、可以 `continue`，
+   * 于是同一条任务跨多次运行。小星只看 `steps` 会以为"它从头开始了"，
+   * `attempt` 才是"这是第几轮"的唯一凭据（也写进 status.json / outbox）。
+   * 从磁盘读而不是内存记：桥重启后 attempt 不能归零。
+   */
+  function nextAttemptOf(workdir) {
+    const read = workdir ? readJsonFile(join(workdir, TASK_FILES.status)) : null
+    return Math.max(0, Number(read?.ok ? read.value?.attempt : 0) || 0) + 1
+  }
 
   function writeOutbox(active, force = false) {
     const outbox = active.outbox
@@ -875,6 +941,7 @@ export function createTaskRunner(options) {
       lastTool: active.lastTool,
       updatedAt: now(),
       error: null,
+      attempt: active.attempt ?? 1,
       artifactsCount: listArtifacts(active.workdir).length,
     }
   }
@@ -929,26 +996,38 @@ export function createTaskRunner(options) {
 
   /**
    * 结算一个 active：写 结果.md（不截断）+ progress 终态 + status.json 终态 + outbox 摘要。
+   *
+   * 三种结算形态（2026-11-08 #86）：
+   *   · `done`    → 写 结果.md、progress `done`、**归档会话**（宿主侧按 status 判断）
+   *   · `failed`  → 写 结果.md、progress `error`、**不归档**（会话保留，可以 continue）
+   *   · `paused`  → **不写 结果.md**（没做完的东西不该冒充"最终结论"）、
+   *                 progress `paused`、**不归档**、`error` 保持 null（暂停不是错误）
    */
   function settle(active, { status, result = null, error = null }) {
     if (!actives.has(active.taskId)) return null
     actives.delete(active.taskId)
+    const paused = status === PAUSED_STATUS
     const text = String(result ?? '')
-    if (text.trim()) writeResultMd(active.workdir, text)
-    appendProgressEvent(active.workdir, status === 'done'
-      ? { type: 'done', text: `任务完成（${active.steps} 步）` }
-      : { type: 'error', text: `任务失败：${String(error ?? '').split('\n')[0]}` })
+    // 暂停时**不写**结果.md：那份文件是"最终结论"，写个半截进去会让小星
+    // 在 continue 之后仍可能读到旧的中途结论（结果.md 只覆盖写、没有版本号）。
+    if (text.trim() && !paused) writeResultMd(active.workdir, text)
+    appendProgressEvent(active.workdir, paused
+      ? { type: 'paused', text: `任务已暂停（${active.steps} 步）——会话保留、未归档，等 continue 再接着做` }
+      : status === 'done'
+        ? { type: 'done', text: `任务完成（${active.steps} 步）` }
+        : { type: 'error', text: `任务失败：${String(error ?? '').split('\n')[0]}` })
     const artifacts = listArtifacts(active.workdir)
     const finalError = error === null ? null : String(error)
     writeStatusSnapshot(active.workdir, {
       taskId: active.taskId,
       status,
       sessionId: active.sessionId || null,
-      phase: status === 'done' ? 'done' : 'failed',
+      phase: status === 'done' ? 'done' : paused ? 'paused' : 'failed',
       steps: active.steps,
       lastTool: active.lastTool,
       updatedAt: now(),
       error: finalError,
+      attempt: active.attempt ?? 1,
       artifactsCount: artifacts.length,
     })
 
@@ -962,9 +1041,12 @@ export function createTaskRunner(options) {
     outbox.error = finalError
     outbox.progressText = status === 'done'
       ? `已完成（${active.steps} 步，交付物 ${artifacts.length} 个）`
-      : `失败：${String(finalError ?? '').split('\n')[0].slice(0, 120)}`
+      : paused
+        ? `已暂停（会话保留，可 continue；第 ${active.attempt ?? 1} 次）`
+        : `失败：${String(finalError ?? '').split('\n')[0].slice(0, 120)}`
     outbox.protocolVersion = PROTOCOL_VERSION
     outbox.workdir = active.workdir
+    outbox.attempt = active.attempt ?? 1
     outbox.artifactsCount = artifacts.length
     try {
       writeJsonAtomic(outboxFile(active.taskId), outbox)
@@ -972,9 +1054,14 @@ export function createTaskRunner(options) {
       log(`写终态 outbox 失败（${active.taskId}）：${writeError?.message}`)
     }
     if (status === 'done') stats.done += 1
+    else if (paused) stats.paused += 1
     else stats.failed += 1
-    log(`任务 ${active.taskId} → ${status}（${active.steps} 步${text ? `，正文 ${text.length} 字` : ''}，交付物 ${artifacts.length} 个）`)
-    return { ...outbox }
+    log(
+      `任务 ${active.taskId} → ${status}（${active.steps} 步${text && !paused ? `，正文 ${text.length} 字` : ''}，` +
+        `交付物 ${artifacts.length} 个${paused ? '，会话保留未归档' : ''}）`,
+    )
+    // sessionId 带上：宿主侧要靠它归档（outbox 字段里没有 sessionId）
+    return { ...outbox, sessionId: active.sessionId || null }
   }
 
   /** 上次进程跑到一半的 running：标 failed(bridge_restart)，不许静默失踪（需求书 §2.3 / 验收 G7）。 */
@@ -1046,13 +1133,20 @@ export function createTaskRunner(options) {
     }
   }
 
-  /** 挑一条能投的（跳过在跑/在投/做完的）。 */
+  /**
+   * 挑一条能投的（跳过在跑/在投/做完的）。
+   *
+   * ⚠️ 2026-11-08 #86：**只捡 `queued`**（或还没有 outbox）的任务。
+   * 原来只跳过终态，于是 `paused` 一被暂停就在下一轮被当成新任务重新建会话 ——
+   * 用户按"暂停"，看到的却是"又开了一个 handoff-xxx 会话从头跑"（e2e 第六段抓到的真 bug）。
+   * `paused` / `failed` 只能通过 `continue` 续上（同一会话），绝不自动重投。
+   */
   function pickCandidate() {
     for (const entry of scanInbox(dirs)) {
       const task = entry.task
       if (actives.has(task.taskId) || starting.has(task.taskId)) continue
       const outbox = readOutbox(task.taskId)
-      if (outbox && TERMINAL_STATUSES.has(String(outbox.status))) continue
+      if (outbox && String(outbox.status ?? '') !== 'queued') continue
       if (requireApproval && approvalState(dirs, task.taskId) !== 'approved') {
         stats.approvalsPending += 1
         continue
@@ -1090,9 +1184,14 @@ export function createTaskRunner(options) {
       lastStatusWriteAt: 0,
       pendingStatusWrite: false,
       outbox,
+      // 第几次尝试：paused/failed 之后 continue 会 +1（写进 status.json 给看板/小星）
+      attempt: nextAttemptOf(workdir),
+      // 用户点了暂停：turn/end 的中断原因要按 paused 结算，而不是 failed
+      pauseRequested: false,
     }
     outbox.status = 'running'
     outbox.progressText = active.progressText
+    outbox.attempt = active.attempt
     writeJsonAtomic(outboxFile(taskId), { ...outbox, updatedAt: now(), protocolVersion: PROTOCOL_VERSION, workdir })
     appendProgressEvent(workdir, { type: 'phase', phase: 'dispatching', text: '桥已接手，正在为这个任务新建独立 DSH 会话' })
     writeStatusSnapshot(workdir, statusSnapshotOf(active, 'dispatching'))
@@ -1255,6 +1354,12 @@ export function createTaskRunner(options) {
       if (data.turn !== undefined && data.turn !== active.turn) return null
       const kind = String(data.reason?.kind ?? 'completed')
       const cut = truncateText(active.lastAssistantText.trim(), maxResultChars)
+      // 用户刚点了暂停：这一回合被 cancel 掉的中断原因**不是失败**。
+      // （真机上 cancel 触发的 turn/end 会带 user_cancel/cancelled 一类原因；
+      //  我们自己的 pause() 先结算过一次，这里是"事件比结算来得更快"的竞态兜底。）
+      if (active.pauseRequested && kind !== 'completed' && kind !== 'max-tokens') {
+        return settle(active, { status: PAUSED_STATUS, error: null })
+      }
       if (kind === 'completed' || kind === 'max-tokens') {
         if (!String(active.lastAssistantText).trim()) {
           return settle(active, { status: 'failed', error: '这一轮没有可回传的正文（可能只有工具调用，或在中途停下）' })
@@ -1302,6 +1407,182 @@ export function createTaskRunner(options) {
     return null
   }
 
+  // ── 任务控制：暂停 / 继续 / 补充消息（2026-11-08 #86） ──────────────
+  //
+  // 控制指令由小星写进 `controls/`，宿主侧 tick 扫到后调这三个方法。
+  // 放在**运行器**里而不是宿主里，是因为它们必须动 `actives` 这张表：
+  //   · pause 要摘掉登记（让并发位释放），但**不能**把会话当失败处理；
+  //   · continue 要**重新登记** active —— 不登记的话 `onEvent` 认不出这个会话，
+  //     后续 progress / 终态会被静默丢弃（这正是"续上了但小星永远等不到结果"的成因）。
+
+  /**
+   * 暂停一条正在跑的任务：cancel 当前回合 → 标 `paused` → 不归档、不删会话。
+   *
+   * 幂等：任务不在跑（已暂停/已结束）返回 `{ok:false, reason:'not_active'}`，
+   * 不抛异常 —— 重复点两次"暂停"是常态，不该变成错误。
+   */
+  function pause(taskId, { by = 'user' } = {}) {
+    const id = String(taskId ?? '').trim()
+    const active = actives.get(id)
+    if (!active) return { ok: false, reason: 'not_active' }
+    active.pauseRequested = true
+    let cancelError = null
+    try {
+      active.handle?.cancel?.({ kind: 'user' })
+    } catch (error) {
+      cancelError = error?.message ?? String(error)
+      log(`暂停时 cancel 报错（${id}）：${cancelError}`)
+    }
+    // cancel 可能**同步**触发 turn/end（假 ctx / 某些实现），那种情况下 onEvent 已经结算过了
+    if (actives.has(id)) settle(active, { status: PAUSED_STATUS, error: null })
+    log(`任务 ${id} 已暂停（by=${by}，会话保留，不归档${cancelError ? `；cancel 报错：${cancelError}` : ''}）`)
+    return { ok: true, reason: null, sessionId: active.sessionId || '' }
+  }
+
+  /** 把一段正文递进 active 的会话：优先 steer（当轮下一步生效），否则 followup（排队）。 */
+  async function injectInto(active, text, { preferSteer = false } = {}) {
+    const handle = active?.handle
+    if (!handle) return { ok: false, reason: 'no_handle' }
+    const useSteer = preferSteer && typeof handle.steer === 'function'
+    const fn = useSteer ? handle.steer : handle.followup
+    if (typeof fn !== 'function') return { ok: false, reason: 'no_inject' }
+    try {
+      await fn.call(handle, text)
+      if (typeof handle.flush === 'function') await handle.flush()
+      return { ok: true, mode: useSteer ? 'steer' : 'followup' }
+    } catch (error) {
+      return { ok: false, reason: 'inject_failed', error: error?.message ?? String(error) }
+    }
+  }
+
+  /**
+   * 把「暂停 / 失败但会话还活着」的任务**重新登记**为 active，并把正文递进会话。
+   *
+   * `handle` 由宿主提供（它才有 `resolveAgent`）；本方法只做登记与落盘，
+   * 所以能在离线测试里用假 handle 跑通。
+   *
+   * ⚠️ 顺序：**先登记 active 再 followup** —— followup 会触发 flush，
+   * turn/start、tool/call 可能在 followup 内部就到达；登记晚了会被当成"别人的会话"丢掉。
+   *
+   * @param {string} taskId
+   * @param {{sessionId?: string, text?: string, handle?: object, kind?: 'continue'|'note'}} options
+   */
+  async function resume(taskId, { sessionId = '', text = '', handle = null, kind = 'continue' } = {}) {
+    const id = String(taskId ?? '').trim()
+    if (stopped) return { ok: false, reason: 'stopped' }
+    if (!id) return { ok: false, reason: 'bad_task_id' }
+    if (actives.has(id)) return { ok: false, reason: 'already_active' }
+    if (starting.has(id)) return { ok: false, reason: 'starting' }
+    const entry = scanInbox(dirs).find((row) => row.task.taskId === id)
+    if (!entry) return { ok: false, reason: 'task_missing' }
+    // done 的任务**不重开**（2026-11-08 用户搁置：done 之后能不能补充消息还没设计）。
+    // 在这里拦比在宿主拦可靠：任何调用方（continue / note / 未来的接口）都绕不过去。
+    if (String(readOutbox(id)?.status ?? '') === 'done') return { ok: false, reason: 'task_done' }
+    const task = entry.task
+    const workdir = resolveTaskWorkdir(task, root)
+    if (!workdir) return { ok: false, reason: 'bad_workdir' }
+    const sid = String(sessionId ?? '').trim()
+    if (!sid || !handle) return { ok: false, reason: 'no_session' }
+    const body = String(text ?? '').trim()
+    if (!body) return { ok: false, reason: 'empty_text' }
+
+    const attempt = nextAttemptOf(workdir)
+    const outbox = readOutbox(id) ?? createOutbox(id, now(), { protocolVersion: PROTOCOL_VERSION, workdir })
+    const active = {
+      taskId: id,
+      task,
+      workdir,
+      sessionId: sid,
+      handle,
+      turn: null,
+      steps: 0,
+      lastTool: null,
+      phase: 'dispatching',
+      progressText: '正在把任务续上（重新登记活跃）',
+      lastAssistantText: '',
+      startedAt: now(),
+      lastWriteAt: 0,
+      pendingWrite: false,
+      lastStatusWriteAt: 0,
+      pendingStatusWrite: false,
+      outbox,
+      attempt,
+      pauseRequested: false,
+    }
+    actives.set(id, active)
+    appendProgressEvent(workdir, kind === 'note'
+      ? { type: 'note_injected', text: `补充消息（暂停中排队）：${body.slice(0, 120)}`, data: { sessionId: sid, attempt, mode: 'followup' } }
+      : { type: 'continued', text: `继续任务（第 ${attempt} 次尝试）：${body.slice(0, 120)}`, data: { sessionId: sid, attempt, mode: 'followup' } })
+    outbox.status = 'running'
+    outbox.updatedAt = now()
+    outbox.error = null
+    outbox.progressText = '已续上，等它开口'
+    outbox.protocolVersion = PROTOCOL_VERSION
+    outbox.workdir = workdir
+    outbox.attempt = attempt
+    try {
+      writeJsonAtomic(outboxFile(id), outbox)
+    } catch (error) {
+      log(`写续上 outbox 失败（${id}）：${error?.message}`)
+    }
+    writeStatusNow(active, 'dispatched')
+    try {
+      await handle.followup(body)
+      if (!actives.has(id)) return { ok: true, sessionId: sid, attempt } // 极快完成
+      await handle.flush?.()
+      if (!actives.has(id)) return { ok: true, sessionId: sid, attempt }
+      active.phase = 'dispatched'
+      active.progressText = '已续上，等它开口'
+      writeOutbox(active, true)
+      writeStatusNow(active, 'dispatched')
+      stats.resumed += 1
+      log(`任务 ${id} 已续上（session=${sid}，第 ${attempt} 次尝试）`)
+      return { ok: true, sessionId: sid, attempt }
+    } catch (error) {
+      // followup 失败必须**撤销登记**：否则事件会路由进一个不存在的回合，
+      // 下一条控制指令还会以为它"在跑"。
+      actives.delete(id)
+      appendProgressEvent(workdir, { type: 'error', text: `续上失败：${error?.message ?? error}` })
+      log(`任务 ${id} 续上失败：${error?.message ?? error}`)
+      return { ok: false, reason: 'followup_failed', error: error?.message ?? String(error) }
+    }
+  }
+
+  /**
+   * 补充消息（`note`）。
+   *
+   * · 任务在跑 → `handle.steer`（当轮下一步生效、不打断；没有 steer 就退回 followup）
+   * · 任务不在跑（暂停/失败）→ 和 continue 一样**重新登记 active** 后 followup
+   *   （只 followup 不登记 = 事件全丢，那是最糟的失败方式）
+   */
+  async function note(taskId, text, { sessionId = '', handle = null } = {}) {
+    const id = String(taskId ?? '').trim()
+    const body = String(text ?? '').trim()
+    if (!body) return { ok: false, reason: 'empty_text' }
+    const active = actives.get(id)
+    if (active) {
+      const injected = await injectInto(active, body, { preferSteer: true })
+      if (!injected.ok) return injected
+      appendProgressEvent(active.workdir, {
+        type: 'note_injected',
+        text: `补充消息（${injected.mode}）：${body.slice(0, 120)}`,
+        data: { mode: injected.mode, sessionId: active.sessionId },
+      })
+      stats.notes += 1
+      log(`任务 ${id} 收到补充消息（${injected.mode}，当轮生效）`)
+      return { ok: true, mode: injected.mode }
+    }
+    const resumed = await resume(id, { sessionId, text: body, handle, kind: 'note' })
+    if (!resumed.ok) return resumed
+    stats.notes += 1
+    return { ok: true, mode: 'followup', attempt: resumed.attempt }
+  }
+
+  /** 这条任务现在是不是 active（宿主判"continue 是转 steer 还是重新登记"）。 */
+  function isActive(taskId) {
+    return actives.has(String(taskId ?? '').trim())
+  }
+
   function status() {
     return {
       sessionId: '',
@@ -1326,5 +1607,5 @@ export function createTaskRunner(options) {
     stopped = true
   }
 
-  return { tick, onEvent, status, dispose, recoverRunningTasks }
+  return { tick, onEvent, status, dispose, recoverRunningTasks, pause, resume, note, isActive }
 }

@@ -9,6 +9,7 @@ desktop 实例（本插件）                                      study 实例�
 inbox\<taskId>.json ──读── 建会话(cwd=任务目录) ──写──▶ <taskId>\progress.jsonl
 approvals\<taskId>.json ──读── 只投 approved               <taskId>\status.json
 outbox\<taskId>.json ◀──写（摘要，兼容旧读法）              <taskId>\结果.md
+controls\<taskId>-<ts>.json ◀──读（pause/continue/note）  ← 小星写
 ```
 
 小星侧插件在 `D:\桌面\编程作品\study-kit\plugins\dsh-xiaoxing-handoff\`（见那边的 README）。
@@ -27,7 +28,7 @@ outbox\<taskId>.json ◀──写（摘要，兼容旧读法）              <ta
 - 理由：任务会话里的审批弹窗在 GUI 客户端，桥截不到（真机验证）；权限把关放在**任务级审批**（L1/L2/L3）
 - inbox 的 `permission` / `highRiskPermissionPreset` 保留兼容，但不再生效
 
-## 任务会话归档（2026-11-08）
+## 任务会话归档（2026-11-08；#86 收窄为只 done）
 
 程序化新建的会话没绑工作区，会落在 GUI 侧栏「**未分组**」里 —— 几条任务跑完就把用户主列表挤乱。
 
@@ -35,9 +36,12 @@ outbox\<taskId>.json ◀──写（摘要，兼容旧读法）              <ta
 **一个工作区只能接收 cwd 恰好等于它的会话**（`dsh-workspace`：`if (cwd !== this.record.path) throw`），
 和「一任务一子目录」冲突（报错：`its cwd resolves to …\task_xxx`）。用户改选：
 
-> **任务跑到终态（done/failed）就把任务会话归档。**
+> **只有 `done` 才把任务会话归档。**
 
-实现：`archiveSessionOnDone: true`（默认开）；桥在收到结算事件后调
+`paused` / `failed` **不归档**：这两种状态恰恰是"要接着做"的，归档后用户在「已归档」里
+找不到会话，`continue` 也就没有落点（2026-11-08 #86）。
+
+实现：`archiveSessionOnDone: true`（默认开）；桥收到结算事件、且 `status === 'done'` 时才调
 `workspaceRegistry.archiveSession(sessionId)`，会话从「未分组」消失，去「已归档」可回看。
 归档失败只记日志，不影响任务。会话 cwd 仍严格等于任务目录（保留硬隔离）；
 结果看的入口是任务目录的 `结果.md` + 产物文件。
@@ -58,10 +62,37 @@ outbox\<taskId>.json ◀──写（摘要，兼容旧读法）              <ta
        tool/call  → steps++、progress.jsonl 追加一行、status.json 节流覆盖写
        assistant/message → 记最终正文
        turn/end   → 写 结果.md（全文）→ status.json 终态 → outbox（摘要）
+  ⑥ 控制指令（#86）：扫 controls\<taskId>-<ts>.json → pause / continue / note
+       （见下面「任务控制」；每条指令都有下落，执行完删文件）
 ```
 
 **并发上限默认 2**：第 3 个任务保持 `queued`，有空位自动接手，**不报错**。
 用户自己的会话完全不参与 —— 不会收到任何任务消息，也不会被注入打断。
+
+> ⚠️ 只捡 `outbox.status === 'queued'` 的任务开工（#86 修）：原来只跳过终态，
+> 于是 `paused` 的任务下一轮会被当成"还没跑"重新开一个会话从头做 ——
+> 用户按了暂停却看到又多一个 `handoff-xxx`。`paused` / `failed` 只能靠 `continue` 续上。
+
+## 任务控制：暂停 / 继续 / 补充消息（#86）
+
+小星写 `_bridge/controls/<taskId>-<timestamp>.json`，本插件每轮 tick 执行：
+
+| 指令 | 桥侧动作 | 结果 |
+|---|---|---|
+| `pause` | `agent.cancel({ kind: "user" })` → 结算 | `status=paused`、`error=null`、**不归档**、会话保留 |
+| `continue` | `resolveAgent(原 sessionId)` → **重新登记 active** → `followup("继续：<message>")` | 回到 `running`、`attempt` +1、**同一个会话** |
+| `note`（running） | `agent.steer(消息)`（当轮下一步生效，不打断） | 不新开回合 |
+| `note`（paused/failed） | 重新登记 active + `followup` 排队 | 回到 `running` |
+| 任何指令落到 done 任务 | 拒绝（`task_done`），写 `control_failed` | done 不重开（用户搁置项，未实现） |
+
+**三条纪律**：
+
+1. **每条指令都有下落**：执行了写 `progress.jsonl`（`paused` / `continued` / `note_injected`），
+   没执行也写 `control_ignored` / `control_retry` / `control_failed` —— 静默丢弃等于"按了暂停没人知道没生效"。
+2. **暂时性失败重试 3 次**（会话还在启动 / `resolveAgent` 拿不到），永久性失败立刻放弃；
+   无论哪种，控制文件最终都会被删掉，不会每 3 秒重放。
+3. **`continue` 是"续上"不是"重投"**：复用原会话、`attempt` 递增；
+   重新登记 active 是关键 —— 不登记的话 `onEvent` 认不出这个会话，后续进度/终态会被**静默丢弃**。
 
 ## 权限 preset（需求书 §3.4：必须显式设置）
 
@@ -80,9 +111,9 @@ outbox\<taskId>.json ◀──写（摘要，兼容旧读法）              <ta
 
 | 文件 | 写法 | 内容 |
 |---|---|---|
-| `progress.jsonl` | **append-only**，不节流 | `{ts,type,tool?,text?,data?}`；`type ∈ {session_created,task_start,tool/call,phase,error,done}` |
-| `status.json` | 覆盖写，节流 `throttleMs` | `{taskId,status,phase,steps,lastTool,updatedAt,error,artifactsCount,sessionId}` |
-| `结果.md` | 覆盖写，**不截断** | turn/end 时的最终助手正文（失败也保留已产出的正文） |
+| `progress.jsonl` | **append-only**，不节流 | `{ts,type,tool?,text?,data?}`；`type ∈ {session_created,task_start,tool/call,phase,paused,continued,note_injected,error,done}` |
+| `status.json` | 覆盖写，节流 `throttleMs` | `{taskId,status,phase,steps,lastTool,updatedAt,error,attempt,artifactsCount,sessionId}`；`status` 多了 `paused`（不是终态） |
+| `结果.md` | 覆盖写，**不截断** | turn/end 时的最终助手正文（失败也保留已产出的正文；**paused 不写** —— 没做完的不冒充最终结论） |
 
 `outbox\<taskId>.json` 继续写（v1 的 8 个字段不变 + `protocolVersion/workdir/artifactsCount`），
 `result` 是**摘要**（`maxResultChars`），真正的全文在 `结果.md`。
@@ -146,13 +177,19 @@ sessionId: 'session-331d9500-d50b-489c-8fec-e367cd210377'
    所以时机由用户决定（交付说明里写重启窗口）。
 2. **L3 的 `workspace-write` 沙箱**以 DSH 进程的 cwd 为 workspace 根；任务目录若不在该根下，
    写文件可能被沙箱拦住 → 需要用户批准提权。这正是"双保险"的本意，但会让 L3 任务多一步人工确认。
-3. **`agent.cancel()` 没有"继续"语义**：撤销 = 这一轮作废，要重试只能重投。
-4. **会话不删除**：任务结束后会话保留（标题仍是 `handoff-<taskId>`），归档标记写进
-   `status.json`/outbox（`done/failed`），GUI 里会逐步堆积 —— 清理脚本按配置另做（默认手动）。
+3. **`agent.cancel()` 本身没有"继续"语义**：撤销 = 这一轮作废，要重试只能重投。
+   （#86 起 `paused` 可以用 `continue` 续上：桥重新登记 active + followup，但那是"同一会话再开一轮"，
+   不是把被打断的那一轮接回去。）
+4. **会话不删除**：`done` 会话归档、`paused` / `failed` 留在「未分组」（要能继续/补充），
+   GUI 里会逐步堆积 —— 清理脚本按配置另做（默认手动）。
 5. **`结果.md` 只来自"最终助手正文"**：如果模型最后一条消息只有工具调用没有正文，任务会标 failed
    （而不是谎报完成）。
-6. **未在本机真实例上做最终联调**：本次交付包含代码 + 离线测试（纯逻辑 109 项 + 端到端 88 项），
+6. **未在本机真实例上做最终联调**：本次交付包含代码 + 离线测试（纯逻辑 138 项 + 端到端 120 项），
    两个实例都需要重启后才加载新代码（`test-e2e.mjs` 用假 ctx 跑的是真 `host.js` 接线）。
+7. **`note` 走 `agent.steer` 的时机由 DSH 决定**：steer 是"下一步生效"，如果模型已经跑完这一步，
+   它可能表现为下一轮才看到 —— 不是丢消息。老版本没有 `steer` 时退回 `followup`（慢一轮，不丢）。
+8. **控制指令最多 3 秒后才生效**：工具返回只代表"文件写下去了"；真机判效果看
+   `status.json` / `progress.jsonl`，别在同一个回合里立刻断言失败。
 
 ## 停用 / 回滚
 

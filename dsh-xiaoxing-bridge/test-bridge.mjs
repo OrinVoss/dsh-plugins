@@ -631,6 +631,125 @@ process.stdout.write('── v2 运行器：并发池 / 终态落盘 / 孤儿恢
   }
 }
 
+// ════════════════════════════════════════════════════════════════════════
+// 任务控制：暂停 / 继续 / 补充消息（2026-11-08 #86 用户定语义）
+//
+// 这一段是本条需求的核心断言：pause 之后**不再是 failed**、会话不归档、
+// continue 之后事件还能路由回任务（不然就是"续上了但结果永远丢"）。
+// ════════════════════════════════════════════════════════════════════════
+process.stdout.write('── 任务控制：pause / resume / note（#86）\n')
+
+{
+  const root = mkdtempSync(join(tmpdir(), 'bridge-control-'))
+  const dirs = pathsOf(join(root, '_bridge'))
+  ensureDirs(dirs)
+  const workspace = join(root, 'workspace')
+  const taskId = 'task_ctl1'
+  try {
+    writeInbox(dirs, taskOf(taskId, { workdir: join(workspace, taskId), protocolVersion: 2, risk: 'low', approvalMode: 'auto' }))
+    mkdirSync(join(workspace, taskId), { recursive: true })
+    approve(dirs, taskId)
+
+    const clock = { t: 1000 }
+    const followups = []
+    const steers = []
+    const cancelled = []
+    const handle = {
+      sessionId: `session-${taskId}`,
+      followup: (text) => followups.push(text),
+      steer: (text) => steers.push(text),
+      flush: async () => {},
+      cancel: (cause) => cancelled.push(cause),
+    }
+    const runner = createTaskRunner({
+      dirs,
+      workspaceRoot: workspace,
+      maxConcurrentTasks: 1,
+      throttleMs: 0,
+      now: () => clock.t,
+      log: () => {},
+      dispatchTask: async () => handle,
+    })
+    const statusNow = () => readJsonFile(join(workspace, taskId, TASK_FILES.status))?.value
+    const progressText = () => readTextIfExists(join(workspace, taskId, TASK_FILES.progress)) ?? ''
+    const sessionId = handle.sessionId
+
+    check('pathsOf 有 controls 目录（两侧同路径）', dirs.controlsDir.replace(/\\/g, '/').endsWith('/controls'))
+    check('ensureDirs 建出 controls', existsSync(dirs.controlsDir))
+
+    await runner.tick()
+    check('开工：attempt=1', statusNow()?.attempt === 1 && statusNow()?.status === 'running')
+    clock.t = 2000
+    runner.onEvent(sessionId, ev('turn/start', { turn: 1 }))
+    runner.onEvent(sessionId, ev('tool/call', { turn: 1, name: 'read', arguments: { file_path: '资料.md' } }))
+    check('跑起来：steps 记到 1', statusNow()?.steps === 1)
+
+    // ── pause ──────────────────────────────────────────────────────
+    const paused = runner.pause(taskId, { by: 'user' })
+    check('★ pause 调了 agent.cancel({kind:"user"})', paused.ok && cancelled.some((c) => c?.kind === 'user'))
+    check('★ pause → status=paused（不再是 failed/user_cancel）', statusNow()?.status === 'paused')
+    check('★ pause 不写 error（暂停不是失败）', statusNow()?.error === null)
+    check('★ pause 不写 结果.md（没做完的东西不冒充最终结论）',
+      !existsSync(join(workspace, taskId, TASK_FILES.result)))
+    check('★ progress.jsonl 追加 paused 事件', progressText().includes('"paused"'))
+    check('暂停后让出并发位（activeTasks 清空）', runner.status().activeTasks.length === 0)
+    check('重复 pause 返回 not_active（幂等，不抛）', runner.pause(taskId).ok === false)
+    check('暂停后 outbox 摘要说明"会话保留，可 continue"',
+      String(readJsonFile(join(dirs.outboxDir, `${taskId}.json`))?.value?.progressText ?? '').includes('可 continue'))
+
+    // 暂停中被 cancel 出来的 turn/end 不该把状态改回 failed
+    clock.t = 3000
+    runner.onEvent(sessionId, ev('turn/end', { turn: 1, reason: { kind: 'user_cancel' } }))
+    check('★ 暂停后的 turn/end 不会把 paused 改成 failed', statusNow()?.status === 'paused')
+
+    // ── continue（重新登记 active） ────────────────────────────────
+    clock.t = 4000
+    const resumed = await runner.resume(taskId, { sessionId, text: '继续：接着写第三章', handle })
+    check('★ resume 重新登记 active（后续事件路由得回来）', resumed.ok && runner.isActive(taskId))
+    check('★ resume 把「继续：…」递进原任务会话', followups.includes('继续：接着写第三章'))
+    check('★ resume 后 status=running、attempt=2', statusNow()?.status === 'running' && statusNow()?.attempt === 2)
+    check('★ progress.jsonl 追加 continued 事件', progressText().includes('"continued"'))
+    check('resume 没新建会话（还是原 sessionId）', statusNow()?.sessionId === sessionId)
+
+    // 续上之后的事件必须还能路由（这是"禁止静默丢事件"的正面验证）
+    clock.t = 5000
+    runner.onEvent(sessionId, ev('turn/start', { turn: 2 }))
+    runner.onEvent(sessionId, ev('tool/call', { turn: 2, name: 'write', arguments: { file_path: 'ch3.html' } }))
+    check('★ 续上后的 tool/call 仍然路由进任务（steps 继续涨）', statusNow()?.steps === 1 && runner.status().activeTasks[0]?.steps === 1)
+
+    // ── note（running → steer） ────────────────────────────────────
+    const noted = await runner.note(taskId, '补充：图表也用 mermaid 画一版')
+    check('★ note 在 running 用 steer（当轮下一步生效）', noted.ok && noted.mode === 'steer' && steers.includes('补充：图表也用 mermaid 画一版'))
+    check('note 不会变成一条新回合（followup 没被动过）', followups.length === 2)
+    check('★ progress.jsonl 追加 note_injected 事件', progressText().includes('"note_injected"'))
+
+    // 老版本没有 steer → 退回 followup（失败方向安全：至少不丢）
+    delete handle.steer
+    const fallback = await runner.note(taskId, '补充：没有 steer 的那条路')
+    check('note 没有 steer 时退回 followup', fallback.ok && fallback.mode === 'followup' && followups.includes('补充：没有 steer 的那条路'))
+
+    // ── 收尾：正常完成 → done ─────────────────────────────────────
+    clock.t = 6000
+    runner.onEvent(sessionId, ev('assistant/message', { turn: 2, message: { content: [{ type: 'text', text: '第三章写完了' }] } }))
+    const snapshot = runner.onEvent(sessionId, ev('turn/end', { turn: 2, reason: { kind: 'completed' } }))
+    check('★ 续上后能正常结算 done', snapshot?.status === 'done')
+    check('done 才写 结果.md', readTextIfExists(join(workspace, taskId, TASK_FILES.result)) === '第三章写完了')
+    check('done 的 status.json 带 attempt=2（跨轮次可追溯）', statusNow()?.attempt === 2 && statusNow()?.status === 'done')
+    check('done 后 activeTasks 清空', runner.status().activeTasks.length === 0)
+    check('统计里 pause/resume/note 都有记账',
+      runner.status().stats.paused === 1 && runner.status().stats.resumed === 1 && runner.status().stats.notes === 2)
+
+    // 任务不在跑时 note → 重新登记 + followup（不能只 followup 不登记）
+    clock.t = 7000
+    const noteAfterDone = await runner.note(taskId, '已完成的任务不该再被登记')
+    check('done 之后 note 被拒（done 不重开；用户搁置的那条不实现）', noteAfterDone.ok === false)
+
+    runner.dispose()
+  } finally {
+    removeTree(root)
+  }
+}
+
 process.stdout.write(`\n${passed} 项通过`)
 if (failed.length) {
   process.stdout.write(`，${failed.length} 项失败：\n${failed.map((f) => `  ❌ ${f}`).join('\n')}\n`)

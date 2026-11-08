@@ -58,8 +58,10 @@ import {
   createRunner,
   createTaskRunner,
   ensureDirs,
+  listControlCommands,
   pathsOf,
   PROTOCOL_VERSION,
+  TASK_FILES,
   writeJsonAtomic,
   readJsonFile,
 } from './bridge-core.js'
@@ -293,6 +295,35 @@ export function apply(ctx, rawConfig) {
   }
 
   /**
+   * 把一个 DSH `agent` 包成运行器要的句柄。
+   *
+   * 抽出来是因为**两条路都要它**：新建会话（dispatchTaskV2）与
+   * 「暂停后再继续」（控制指令，2026-11-08 #86）。后者拿不到 `dispatchTask`
+   * 建好的句柄，只能 `resolveAgent(sessionId)` 重新包一次 —— 两处各写一份
+   * 必然漂移（比如一处有 steer 一处没有，症状是"补充消息时灵时不灵"）。
+   */
+  function makeAgentHandle(agent, sessionId) {
+    const messageOf = (text) =>
+      createUserMessage({
+        content: [{ type: 'text', text }],
+        // 自定义 source.kind：会话日志里能分清"用户打的"和"另一个实例投的"
+        source: { kind: 'handoff' },
+      })
+    return {
+      sessionId,
+      agent,
+      followup: (text) => agent.followup(messageOf(text)),
+      // steer = 任务在跑时的"补充消息"，当轮下一步生效、不打断。
+      // 老版本 DSH 没有 agent.steer → 退回 followup（排队跑下一轮），
+      // 失败方向是安全的：消息不会丢，最多慢一轮。
+      steer: (text) => (typeof agent.steer === 'function' ? agent.steer(messageOf(text)) : agent.followup(messageOf(text))),
+      flush: () => ctx.sessions.flush(agent.session),
+      cancel: (cause) => agent.cancel?.(cause),
+      whenIdle: () => agent.whenIdle?.(),
+    }
+  }
+
+  /**
    * 给一个任务新建独立会话（v2 的 dispatchTask）。
    *
    * **只建会话、不 followup**：运行器会先登记 active 再发正文，
@@ -351,30 +382,19 @@ export function apply(ctx, rawConfig) {
       log(`挂审批监听失败（${task.taskId}）：${error?.message}`)
     }
     log(`为 ${task.taskId} 新建会话 ${sessionId}（cwd=${workdir}，agentPreset=${agentPreset || '（实例默认）'}）`)
-    return {
-      sessionId,
-      agent,
-      followup: (text) =>
-        agent.followup(
-          createUserMessage({
-            content: [{ type: 'text', text }],
-            // 自定义 source.kind：会话日志里能分清"用户打的"和"另一个实例投的"
-            source: { kind: 'handoff' },
-          }),
-        ),
-      flush: () => ctx.sessions.flush(agent.session),
-      cancel: (cause) => agent.cancel?.(cause),
-      whenIdle: () => agent.whenIdle?.(),
-    }
+    return makeAgentHandle(agent, sessionId)
   }
 
   /**
-   * 任务终结后归档任务会话（2026-11-08 用户决定）。
+   * 任务**自然完成（done）**后归档任务会话（2026-11-08 用户决定；#86 收窄到只 done）。
    *
    * 背景：DSH 的硬约束是「一个工作区只能接收 cwd 恰好等于该目录的会话」
    * （`dsh-workspace`：`if (cwd !== this.record.path) throw`），所以
    * 「一任务一子目录 cwd」和「都归入共享分组」天生冲突（真机日志已证实）。
    * 用户改选：**任务结束就归档** —— 会话从「未分组」消失，结果都在任务目录里。
+   *
+   * ⚠️ 2026-11-08 #86：`paused` / `failed` **不归档**。归档的会话在 GUI 里被收进
+   * 「已归档」，用户要"继续/补充消息"时找不到它 —— 而这两种状态恰恰是要继续的。
    *
    * 归档失败只记日志、不影响任务（体验问题，不是投递正确性）。
    */
@@ -507,6 +527,136 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  // ── 任务控制：暂停 / 继续 / 补充消息（2026-11-08 #86）──────────────────
+  //
+  // 小星写 `_bridge/controls/<taskId>-<ts>.json`，这里每轮 tick 扫一次执行。
+  // 三条纪律：
+  //   ① **每条指令都要有下落**：执行了写 progress（paused/continued/note_injected），
+  //      没执行也要写 control_ignored/control_failed —— 静默丢掉等于"用户按了暂停，没人知道没生效"。
+  //   ② 暂时性失败（会话还没就绪）**重试 3 次**再放弃，永久性失败（没会话/任务不在跑）立刻放弃。
+  //   ③ 处理后删文件（和 `decisions/` 同一套）；留着会每 3 秒重放一次。
+  const controlAttempts = new Map() // 控制文件名 → 已重试次数
+
+  /** 找一条任务现在的会话 id：先在内存登记里找，再退回 status.json（桥重启后内存是空的）。 */
+  function sessionIdForTask(taskId) {
+    for (const [sessionId, info] of taskSessions) {
+      if (info?.taskId === taskId) return sessionId
+    }
+    const snapshot = readJsonFile(join(workspaceRoot, taskId, TASK_FILES.status))
+    return String(snapshot?.ok ? snapshot.value?.sessionId ?? '' : '').trim()
+  }
+
+  /** `resolveAgent` → 句柄；拿不到返回 null（由调用方按"暂时性失败"重试）。 */
+  async function resolveTaskHandle(sessionId) {
+    if (!sessionId) return null
+    try {
+      const resolved = await ctx.sessionController.resolveAgent(sessionId)
+      if (!resolved?.agent) return null
+      return makeAgentHandle(resolved.agent, sessionId)
+    } catch (error) {
+      log(`控制指令 resolveAgent 失败（${sessionId}）：${error?.message}`)
+      return null
+    }
+  }
+
+  function dropControlFile(file) {
+    try {
+      unlinkSync(file)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * 扫一遍控制指令并执行。
+   *
+   * 只处理 `dirs.controlsDir` 下形状合法的文件（`listControlCommands` 负责校验）；
+   * 坏文件跳过、不删 —— 手工写歪的指令修好后下一轮还能用。
+   */
+  async function drainControls() {
+    // 旧模式（v1：固定会话、单任务串行）没有"一任务一会话"的句柄表，控制指令无从执行。
+    // 这里直接跳过（而不是让 runner.pause 变成 undefined 把整个 tick 打挂）。
+    if (typeof runner.pause !== 'function') return
+    const commands = listControlCommands(dirs.controlsDir)
+    for (const command of commands) {
+      const { file, name, taskId, action } = command
+      const message = String(command.message ?? '').trim()
+      const workdir = join(workspaceRoot, taskId)
+      if (action === 'note' && !message) {
+        appendBridgeProgress(workdir, { type: 'control_ignored', text: 'note 没生效：指令里没有 message' })
+        dropControlFile(file)
+        continue
+      }
+      // ① 暂停：不需要会话句柄，直接让运行器 cancel + 标 paused
+      if (action === 'pause') {
+        const outcome = runner.pause(taskId, { by: 'user' })
+        if (!outcome.ok) {
+          appendBridgeProgress(workdir, {
+            type: 'control_ignored',
+            text: `pause 没生效：任务不在运行（${outcome.reason}；可能已经暂停/结束，或还没轮到它）`,
+          })
+          log(`${taskId} pause 未生效（${outcome.reason}）`)
+        }
+        controlAttempts.delete(name)
+        dropControlFile(file)
+        continue
+      }
+
+      // ② 继续 / 补充：需要"任务 -> 会话"那一头
+      const sessionId = sessionIdForTask(taskId)
+      const text = action === 'continue'
+        ? `继续：${message || '（接着上次的做，做完给最终答复）'}`
+        : message
+      let outcome = null
+      if (action === 'continue' && runner.isActive(taskId)) {
+        // 已经跑着还说"继续"——当补充消息塞进去，别重复登记（否则会两个 active 抢同一个会话）
+        outcome = await runner.note(taskId, text)
+      } else if (action === 'note' && runner.isActive(taskId)) {
+        outcome = await runner.note(taskId, text)
+      } else if (!sessionId) {
+        outcome = { ok: false, reason: 'no_session' }
+      } else {
+        const handle = await resolveTaskHandle(sessionId)
+        if (!handle) {
+          // 会话可能正在启动/重启 —— 交给重试逻辑，别把用户的指令弄丢
+          outcome = { ok: false, reason: 'no_handle', transient: true }
+        } else {
+          outcome = action === 'note'
+            ? await runner.note(taskId, text, { sessionId, handle })
+            : await runner.resume(taskId, { sessionId, text, handle })
+        }
+      }
+
+      if (outcome?.ok) {
+        controlAttempts.delete(name)
+        dropControlFile(file)
+        log(`${taskId} 控制指令 ${action} 已执行（${outcome.mode ? `mode=${outcome.mode}` : '已续上'}）`)
+        continue
+      }
+
+      const reason = String(outcome?.reason ?? 'unknown')
+      const transient = outcome?.transient === true || reason === 'followup_failed' || reason === 'no_handle'
+      const attempts = (controlAttempts.get(name) ?? 0) + 1
+      if (transient && attempts < 3) {
+        controlAttempts.set(name, attempts)
+        appendBridgeProgress(workdir, {
+          type: 'control_retry',
+          text: `${action} 暂时没生效（${reason}${outcome?.error ? `：${outcome.error}` : ''}），第 ${attempts}/3 次，3 秒后重试`,
+        })
+        log(`${taskId} 控制指令 ${action} 暂时失败（${reason}），第 ${attempts}/3 次重试`)
+        continue
+      }
+      controlAttempts.delete(name)
+      appendBridgeProgress(workdir, {
+        type: 'control_failed',
+        text: `${action} 没生效（${reason}${outcome?.error ? `：${outcome.error}` : ''}）—— 指令已丢弃，需要的话重新下一次`,
+      })
+      log(`${taskId} 控制指令 ${action} 失败（${reason}），已丢弃`)
+      dropControlFile(file)
+    }
+  }
+
   /**
    * 旧模式（v1）的投递：固定会话、单任务串行。行为与旧版完全一致 —— 回滚用。
    */
@@ -593,6 +743,8 @@ export function apply(ctx, rawConfig) {
     try {
       const outcome = await runner.tick()
       drainApprovalDecisions()
+      // 控制指令在 tick 之后处理：先让新任务/终态落定，再看"这条任务的会话现在是什么"
+      await drainControls()
       if (outcome?.dispatched) beat()
     } catch (error) {
       log(`tick 出错：${error?.stack ?? error}`)
@@ -607,10 +759,14 @@ export function apply(ctx, rawConfig) {
       const snapshot = runner.onEvent(session?.id, event)
       if (snapshot) {
         beat()
-        // 结算快照 = 任务终态 → 归档任务会话（2026-11-08 用户决定）
-        // ⚠️ 结算 outbox 快照里可能没 sessionId（outbox 字段不含它）→ 用事件自带的 session.id
+        // 结算快照 = 任务终态 → 归档任务会话。
+        // ⚠️ 2026-11-08 #86 用户定语义：**只有 done 归档**。paused / failed 的会话
+        //    必须留着 —— 它们要继续/补充消息，归档会把会话从列表里拿掉。
+        // ⚠️ 结算 outbox 快照里可能没 sessionId（老 shapes）→ 用事件自带的 session.id
         const settledSessionId = snapshot.sessionId ?? session?.id
-        if (settledSessionId) archiveTaskSession(settledSessionId, snapshot.taskId ?? '').catch(() => {})
+        if (String(snapshot.status ?? '') === 'done' && settledSessionId) {
+          archiveTaskSession(settledSessionId, snapshot.taskId ?? '').catch(() => {})
+        }
       }
     } catch (error) {
       log(`处理会话事件出错（${event?.type}）：${error?.message}`)
