@@ -1,0 +1,33 @@
+{
+  "name": "dsh-peer-channel",
+  "version": "0.1.1",
+  "private": true,
+  "description": "DSH↔DSH 对等通道（方案 B）：自包含复用手机通道的 E2E/协议/重连/outbox，通过中继服务器互相发消息。",
+  "type": "module",
+  "main": "host.js",
+  "exports": {
+    ".": "./host.js",
+    "./core": "./peer-core.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "dsh": ">=0.2.0-rc.2 <0.3.0",
+    "node": ">=22.5.0"
+  },
+  "files": [
+    "host.js",
+    "peer-core.js",
+    "cordis.patch.yml",
+    "README.md",
+    "lib",
+    "test-peer-pairing.mjs",
+    "test-peer-send-inbox.mjs",
+    "test-peer-host.mjs",
+    "test-relay-role-params.mjs"
+  ]
+}

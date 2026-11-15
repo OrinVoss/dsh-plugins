@@ -1,0 +1,35 @@
+# dsh-peer-channel 的加载行（DSH↔DSH 对等通道，方案 B）
+#
+# ⚠️ 本包已装到主 DSH 的 desktop profile；小星 study profile 未动。
+#    服务端已就绪（commit 1e242cd / 6fef50f），桌面 DSH 重启后加载工具面。
+#
+# ⚠️ 它和 dsh-xiaoxing-phone **是两条独立关系**：
+#      pc  ── android   （现有，一行没动）
+#      dsh ── dsh       （新增，独立配对接口 /v1/dsh/pair/*）
+#    重新配对这个通道**不会**解绑手机（服务端 BindDshPair 只动 dsh 关系）。
+#
+# ⚠️ 身份/私钥落本地 dataDir（identity.json 0600），**不进 git、不传服务器**。
+- insert:
+    - id: dsh-peer-channel
+      name: 'dsh-peer-channel'
+      config:
+        # 身份 / 私钥 / outbox 落盘目录（本机，不进 git）
+        dataDir: 'D:\dsh-study\peer-channel'
+
+        # 中继服务器（和手机通道同一台；wss 或 http(s) 都认）
+        # 空 = 只能用工具的 serverUrl 参数临时给
+        serverUrl: ''
+
+        # 首次配对令牌（服务端 config.yaml 里那个）。空 = 用工具的 bootstrapToken 参数给
+        bootstrapToken: ''
+
+        # 报给服务器的设备名（在服务器上认人用）
+        deviceName: 'dsh-peer'
+
+        # 心跳 / 重连退避（和手机通道同一套默认值）
+        heartbeatIntervalMs: 30000
+        reconnectMinMs: 1000
+        reconnectMaxMs: 60000
+
+        # 日志：一行一条（warn/error 也会记下来，dsh_peer_status 会显示最近一条）
+        logFile: 'D:\dsh-study\logs\peer-channel.log'
