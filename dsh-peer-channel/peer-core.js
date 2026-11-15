@@ -333,7 +333,7 @@ async function httpJson(fetchImpl, url, { method = 'GET', token, body, timeoutMs
  *
  * @param {object} options
  * @param {string} options.serverUrl wss://host/v1/ws（或 http(s) 基址）
- * @param {string} options.bootstrapToken 服务端 config 里的首次配对令牌
+ * @param {string} options.bootstrapToken 服务端 config.yaml 里的首次配对令牌（发起方必需）
  * @param {string} [options.deviceName]
  * @param {string} [options.dataDir]
  * @param {Function} [options.fetchImpl]
@@ -380,8 +380,9 @@ export async function startPairing({
 }
 
 /**
- * 认领配对码（**被邀请方**）。
+ * 认领配对码（**被邀请方**）。服务器认领接口不校验 Bearer，因此不需要 bootstrap token。
  *
+ * @param {string} [options.bootstrapToken] 兼容旧调用；可不传，传了也会带上
  * @returns {Promise<{peerDeviceId: string|null, pairingFingerprint: string, keyFingerprint: string, peer: object}>}
  */
 export async function claimPairing({
@@ -394,14 +395,13 @@ export async function claimPairing({
   timeoutMs = 15_000,
   now = () => Date.now(),
 } = {}) {
-  if (!bootstrapToken) throw new Error('缺首次配对令牌（服务端 config.yaml 里的 bootstrap token）')
   if (!looksLikeCode(code)) throw new Error(`配对码不合法：${JSON.stringify(code)}（8 位，去掉 0/O/1/I/L）`)
   const httpBase = httpBaseOf(serverUrl)
   const identity = ensureIdentity({ dataDir, serverUrl, deviceName, now })
 
   const response = await httpJson(fetchImpl, `${httpBase}${PAIR_PATHS.claim}`, {
     method: 'POST',
-    token: bootstrapToken,
+    token: bootstrapToken || undefined,
     body: claimPairingBody({ identity, code, deviceName }),
     timeoutMs,
   })

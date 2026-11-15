@@ -300,7 +300,7 @@ export function apply(ctx, rawConfig = {}) {
           properties: {
             code: { type: 'string', description: '8 位配对码（大小写不敏感，忽略空格和连字符）' },
             serverUrl: { type: 'string', description: '中继服务器地址，如 wss://host/v1/ws。不传用插件配置里的' },
-            bootstrapToken: { type: 'string', description: '服务端 config.yaml 里的首次配对令牌。不传用插件配置里的' },
+            bootstrapToken: { type: 'string', description: '仅发起方需要；认领方可不传（服务器认领接口不校验）' },
             deviceName: { type: 'string', description: '报给服务器的设备名，默认 dsh-peer' },
           },
         },
@@ -310,7 +310,6 @@ export function apply(ctx, rawConfig = {}) {
             const serverUrl = String(args.serverUrl ?? '').trim() || String(config.serverUrl ?? '').trim()
             const bootstrapToken = String(args.bootstrapToken ?? '').trim() || String(config.bootstrapToken ?? '').trim()
             if (!serverUrl) return { text: '认领失败：没有 serverUrl（工具参数或 cordis 配置里给一个，形如 wss://host/v1/ws）' }
-            if (!bootstrapToken) return { text: '认领失败：没有 bootstrapToken（服务端 config.yaml 里的首次配对令牌）' }
 
             const record = await claimPairing({
               serverUrl,

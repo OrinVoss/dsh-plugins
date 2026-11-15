@@ -258,6 +258,23 @@ check('空 serverUrl 会报错（不静默连错地方）', (() => {
     threw = error.message
   }
   check('响应里没有对端公钥 → 报错', threw.includes('X25519'), threw)
+
+  // 被邀请方不应该需要 bootstrap token：服务器 claim 接口不校验
+  const noTokenDir = join(root, 'peer-claim-no-token')
+  const noTokenMock = mockFetch(() => ({
+    json: {
+      ok: true,
+      peer: { device_id: 'dev_peer_nt', sign_pubkey: peerKeys.sign.publicKey, x25519_pubkey: peerKeys.ecdh.publicKey },
+    },
+  }))
+  const noTokenRecord = await claimPairing({
+    serverUrl: SERVER_WS,
+    code: 'ABCD2345',
+    dataDir: noTokenDir,
+    fetchImpl: noTokenMock.impl,
+  })
+  check('claim 不传 bootstrapToken 也能完成', noTokenRecord.peerDeviceId === 'dev_peer_nt', noTokenRecord.peerDeviceId)
+  check('claim 不传 token 时不发 Authorization', noTokenMock.calls[0].headers.authorization === undefined, JSON.stringify(noTokenMock.calls[0].headers))
 }
 
 // ── 5. status：三种状态 + claimed 落盘 ────────────────────────────
