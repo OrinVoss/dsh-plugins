@@ -497,7 +497,32 @@ window.__ModuleLoader__.load({
     /**
      * user 渲染器的遮蔽件：官方气泡 + 编辑 / 撤回按钮；编辑时换成内联编辑框。
      */
-    function makeUserShadow(resolveOriginal) {
+    /**
+   * 只做一件事的错误边界：**官方组件抛错时，别让我们的 slot 条目被让位**。
+   *
+   * 为什么必须有（2026-11-15，DSH 0.2.2-rc.3 真机事故）：slot core 的规则是「条目渲染抛错
+   * → 记进 abdicated 集合 → entriesOfSlot 跳过它 → 退回同 key 的下一个条目（官方）」。
+   * 于是界面表现成"插件按钮凭空不见了"，气泡还是官方渲染的，连报错都看不到。
+   * 用 class 组件是因为函数组件做不了 componentDidCatch。
+   */
+  class OriginalBoundary extends React.Component {
+    constructor(props) {
+      super(props)
+      this.state = { failed: false }
+    }
+    static getDerivedStateFromError() {
+      return { failed: true }
+    }
+    componentDidCatch(error) {
+      if (typeof this.props.onError === 'function') this.props.onError(error)
+    }
+    render() {
+      if (this.state.failed) return this.props.fallback === undefined ? null : this.props.fallback
+      return this.props.children
+    }
+  }
+
+  function makeUserShadow(resolveOriginal) {
       return function UserNodeWithRecall(props) {
         const rootRef = React.useRef(null)
         const [, setTick] = React.useState(0)
@@ -602,6 +627,29 @@ window.__ModuleLoader__.load({
         }
 
         const Original = resolveOriginal('user')
+
+        /**
+         * 渲染官方组件，外面套一层最小错误边界。
+         *
+         * 0.2.2-rc.3 给官方 `user` 条目加了
+         *   children: { 'conversation.chat.user.before': { kind: 'chain', scope: 'session' } }
+         * 运行时据此给条目**注入 `renderSlotChain`**，而官方 `UserStyleBubble` 现在无条件调用它：
+         *   renderSlotChain('conversation.chat.user.before', { source, kind }, { fallback: null })
+         * 我们的遮蔽条目没声明 children → prop 是 undefined → 渲染即抛
+         * `renderSlotChain is not a function` → abdicate → 按钮消失。
+         *
+         * 双保险：
+         *  1. register() 里把官方条目的 `children` 一起复制过去（正常路径，装饰链完整）；
+         *  2. 这里兜一层错误边界：万一还有别的 prop 缺失，降级用 `renderSlotChain: () => null`
+         *     渲染官方组件——气泡与按钮都保住，真实错误上报到宿主（/message-edit-api/client-error）。
+         */
+        const renderOriginal = () => {
+          if (Original === undefined) return null
+          return React.createElement(OriginalBoundary, {
+            fallback: React.createElement(Original, { ...props, renderSlotChain: () => null }),
+            onError: (error) => report('original-render', error),
+          }, React.createElement(Original, props))
+        }
 
         /**
          * 量出当前气泡的实测盒子（相对 .me-root 的 top/left + 宽高 + 到右缘的距离）。
@@ -777,7 +825,7 @@ window.__ModuleLoader__.load({
             ref: rootRef,
             'data-me-mask': '1',
             style: { display: 'contents' },
-          }, Original === undefined ? null : React.createElement(Original, props))
+          }, renderOriginal())
         }
 
         if (editing) {
@@ -806,7 +854,7 @@ window.__ModuleLoader__.load({
                 minHeight: `${editBox.height}px`,
               }
           return React.createElement('div', { className: 'me-root', ref: rootRef, 'data-editing': '1' },
-            Original === undefined ? null : React.createElement(Original, props),
+            renderOriginal(),
             React.createElement('div', {
               className: 'me-editor',
               style: boxStyle,
@@ -858,7 +906,7 @@ window.__ModuleLoader__.load({
           ref: rootRef,
           ...(confirming ? { 'data-confirming': '1' } : {}),
         },
-          Original === undefined ? null : React.createElement(Original, props),
+          renderOriginal(),
           // 排进原生操作行：给原生行加 padding-right 腾出位置，这两个图标钮补在复制键右侧。
           React.createElement('div', { className: 'me-actions' },
             React.createElement('button', {
@@ -913,6 +961,19 @@ window.__ModuleLoader__.load({
 
     function apply(ctx) {
       ensureCss()
+
+      // 条目渲染抛错会被 slot core 让位（abdicate）：把它记下来。
+      // 不接这条钩子，故障在界面上只表现为"某个插件的按钮不见了"，日志里什么都没有。
+      const onEntryError = ctx.slots.onEntryError
+      if (typeof onEntryError === 'function') {
+        ctx.effect(() => onEntryError.call(ctx.slots, (slotName, entry, error) => {
+          if (slotName !== SLOT) return
+          const key = entry !== null && entry !== undefined && entry.options !== undefined
+            ? String(entry.options.key)
+            : '?'
+          report('entry-error:' + key, error)
+        }))
+      }
 
       /** kind → 我们自己注册的组件，用于从 slot 的 entries 里排除自己。 */
       const ownComponents = new Map()
@@ -994,7 +1055,7 @@ window.__ModuleLoader__.load({
         // 复制官方的 locale → kit.t 才有值；复制 inject → 官方 inject 的 props（如 useHostInfo）才有值。
         // 不复制就会让官方组件抛 `t is not a function` / `useHostInfo is not a function`，
         // 条目被 slot 让位（abdicated），按钮也就不出现。
-        return ctx.slots.register({
+        const options = {
           name: SLOT,
           key: kind,
           // 用远低于官方的优先级：既是遮蔽（slot core：同 key 不同 priority 共存、
@@ -1002,7 +1063,22 @@ window.__ModuleLoader__.load({
           priority: -999,
           ...(official === undefined || official.locale === undefined ? {} : { locale: official.locale }),
           ...(official === undefined || official.inject === undefined ? {} : { inject: official.inject }),
-        }, component)
+          // 0.2.2-rc.3+：官方 user 条目用 `children` 声明子槽 conversation.chat.user.before，
+          // 运行时**只给声明了 children 的条目**注入 renderSlotChain。不复制这一项，官方组件
+          // 渲染就会抛错（详见 renderOriginal 的注释）。
+          ...(official === undefined || official.children === undefined ? {} : { children: official.children }),
+        }
+        try {
+          return ctx.slots.register(options, component)
+        } catch (error) {
+          // 复制 children 可能撞上运行时的"子槽已声明"校验；退一步不带 children 注册，
+          // 由 OriginalBoundary 的降级渲染兜住（按钮在、装饰链由 fallback 跳过）。
+          if (options.children === undefined) throw error
+          report('register-children', error)
+          const withoutChildren = { ...options }
+          delete withoutChildren.children
+          return ctx.slots.register(withoutChildren, component)
+        }
       }
 
       /**
@@ -1053,7 +1129,7 @@ window.__ModuleLoader__.load({
         }
         registeredSignature = signatureOf(official)
         report('ready-late', new Error(
-          'v=16 registered user shadow;' +
+          'v=17 registered user shadow;' +
           ` officialLocale=${String(official.locale)} officialInject=${typeof official.inject}`,
         ))
         return true
@@ -1134,7 +1210,7 @@ window.__ModuleLoader__.load({
       }
       const official = resolveEntry('user')
       report('ready', new Error(
-        `v=16 entries=${typeof ctx.slots.entries} captured=${captured.size} officialUser=${official === undefined ? 'none' : 'ok'}` +
+        `v=17 entries=${typeof ctx.slots.entries} captured=${captured.size} officialUser=${official === undefined ? 'none' : 'ok'}` +
         ` officialLocale=${official === undefined ? '?' : String(official.locale)}` +
         ` userEntries=[${probe.join(' | ')}]`,
       ))

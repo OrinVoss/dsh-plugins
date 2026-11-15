@@ -157,7 +157,7 @@ check('包装层不改变官方宽度基准（.me-root 必须是块级，不能 
 check('✓/✕ 不进盒子（盒子高度==气泡高度）', /me-editor-actions\{position:absolute;right:0;top:calc\(100% \+ 4px\)/.test(client))
 check('盒子宽度不被 CSS 上限压过实测值', /me-editor\{box-sizing:border-box;max-width:100%/.test(client))
 const editingBranch = client.slice(client.indexOf('if (editing) {'), client.indexOf("className: 'me-editor'"))
-check('编辑态无缝：官方消息本体照常渲染', editingBranch !== '' && /React\.createElement\(Original, props\)/.test(editingBranch) && /'data-editing': '1'/.test(editingBranch))
+check('编辑态无缝：官方消息本体照常渲染', editingBranch !== '' && /renderOriginal\(\)/.test(editingBranch) && /'data-editing': '1'/.test(editingBranch))
 check('编辑时收起操作行并撤掉预留 padding（官方操作行也隐藏）', /\[data-editing="1"\] \.me-actions\{display:none\}/.test(client) && /\[data-editing="1"\] \[data-clock="start"\]\{padding-right:0;visibility:hidden\}/.test(client))
 check('编辑器覆盖层带上实测几何', /position: 'absolute'/.test(client) && /minHeight: `\$\{editBox\.height\}px`/.test(client))
 check('编辑过渡动画：蓝底→白底+蓝环', /@keyframes me-edit-morph/.test(client) && /0%\{background:var\(--dsw-specific-bubble\);border-color:transparent\}/.test(client))
@@ -225,6 +225,19 @@ check('拓展包的 patch 里声明了本包', fs.readFileSync(path.join(dir, '.
 check('撤回弹窗层级高于官方吸顶条（z-index ≥ 8）', /\.me-confirm\{[^}]*z-index:\s*(?:[89]|[1-9]\d+)/.test(client))
 check('编辑框也抬了层级（避免被同消息里的代码块吸顶条盖住）', /\.me-editor\{[^}]*z-index:\s*(?:[89]|[1-9]\d+)/.test(client))
 check('弹窗层级仍低于官方菜单/面板（1100）', !/\.me-confirm\{[^}]*z-index:\s*(?:1[1-9]\d{2}|[2-9]\d{3,})/.test(client))
+
+// ---------------------------------------------------------------- DSH 0.2.2-rc.3 兼容
+// rc.3 给官方 user 条目加了 children: { 'conversation.chat.user.before': … }，运行时据此
+// 注入 renderSlotChain；官方 UserStyleBubble 现在无条件调用它。我们的遮蔽条目若不复制
+// children，渲染就抛错 → slot core 让位(abdicate) → 按钮凭空消失（2026-11-15 真机）。
+check('注册时复制官方条目的 children（rc.3 靠它注入 renderSlotChain）',
+  /official\.children === undefined \? \{\} : \{ children: official\.children \}/.test(client))
+check('renderSlotChain 缺失时降级渲染官方组件（不整条消失）',
+  /renderSlotChain: \(\) => null/.test(client) && /class OriginalBoundary extends React\.Component/.test(client))
+check('官方组件渲染抛错被本地边界接住并上报',
+  /componentDidCatch\(error\)/.test(client) && /report\('original-render', error\)/.test(client))
+check('订阅 slot 条目错误（abdicate 可诊断）',
+  /ctx\.slots\.onEntryError/.test(client) && /report\('entry-error:'/.test(client))
 
 process.stdout.write(notes.join('\n') + '\n')
 if (failures.length > 0) {

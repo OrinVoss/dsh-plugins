@@ -355,6 +355,47 @@ curl.exe -s -X POST http://127.0.0.1:19387/message-edit-api/selftest
 
 ---
 
+## 五点五、DSH 0.2.2-rc.3 适配（2026-11-15）
+
+升级到 0.2.2-rc.3 后真机反馈"插件用不了了"：用户气泡上只剩官方的复制键，编辑/撤回两个钮消失。
+用 `cordis_inspect` 的 Client `Slots.listSubTree('conversation.chat.node')` 一查就定死了：
+
+```
+occupants: { key: "user", priority: -999, active: false }   ← 我们的遮蔽条目
+           { key: "user", priority: 0,    active: true  }   ← 官方
+```
+
+`active: false` = 被 **abdicate（让位）** 了。slot core 的规则是：条目渲染抛错 → 记进 `abdicated`
+集合 → `entriesOfSlot()` 跳过它 → 退回同 key 的下一个条目。界面表现就是"按钮凭空消失"，
+而且气泡还是官方渲染的，看着一切正常。
+
+**根因**（rc.5 → rc.3 的官方改动）：rc.3 给官方 `user` 条目加了子槽声明
+
+```js
+ctx.slots.register({
+  name: 'conversation.chat.node', key: 'user', locale: NS,
+  children: { 'conversation.chat.user.before': { kind: 'chain', scope: 'session' } },
+}, UserMessageNodeView)
+```
+
+运行时**只给声明了 `children` 的条目注入 `renderSlotChain`**；而 `UserStyleBubble` 现在无条件调用
+`renderSlotChain('conversation.chat.user.before', …)`。我们的遮蔽条目没声明 children →
+这个 prop 是 `undefined` → 渲染抛 `renderSlotChain is not a function` → 让位。
+
+**修法（双保险）**：
+
+1. `register()` 里把官方条目的 `children` 一起复制过去（`official.children` 确实存在，
+   运行时条目形状里就有这个字段）——正常路径，`conversation.chat.user.before` 装饰链完整。
+   若复制导致注册失败（例如撞上子槽重复声明），退回不带 children 再注册一次。
+2. `renderOriginal()` 把官方组件包进一个**最小错误边界** `OriginalBoundary`：万一还有别的 prop
+   缺失，降级用 `renderSlotChain: () => null` 重渲染官方组件——气泡与按钮都保住，
+   真实错误通过 `/message-edit-api/client-error` 上报。
+
+另外订阅了 `ctx.slots.onEntryError`：以后再被让位，宿主 `/message-edit-api/state` 的
+`clientErrors` 里会直接写着是哪个 key、什么错，不用再靠肉眼猜"功能不见了"。
+
+自检新增 4 条回归（children 复制 / 降级渲染 / 错误边界上报 / onEntryError 订阅）。
+
 ## 六、已知限制
 
 - 客户端的隐藏是**按轮次**的粗粒度：撤回一条消息会隐藏它所在轮次及其之后的所有轮次
