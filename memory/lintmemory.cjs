@@ -231,8 +231,14 @@ check('索引摘要与 frontmatter description 一致（同一事实不许有两
 check('正文双链 [[…]] 都命中某个条目的 name', () => {
   const names = new Set(entries.map((e) => e.meta.name).filter(Boolean))
   const bad = []
+  // 代码里的 [[TOKEN]] 是**字面量**（协议标记/示例），不是双链：例如 study-kit 记忆里的
+  // `[[LOCAL_RULES_UPDATE]]`（会话日志里要按字面搜这个标记）。扫描前把围栏块与行内代码剔掉，
+  // 免得把"标记"误报成"链接写错"。
+  const stripCode = (text) => text
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`\n]*`/g, ' ')
   for (const e of entries) {
-    for (const m of fs.readFileSync(e.p, 'utf8').matchAll(/\[\[([^\]\n]+)\]\]/g)) {
+    for (const m of stripCode(fs.readFileSync(e.p, 'utf8')).matchAll(/\[\[([^\]\n]+)\]\]/g)) {
       const x = m[1].trim()
       if (x === '双链' || names.has(x)) continue
       bad.push(`${e.r} → [[${x}]]`)
