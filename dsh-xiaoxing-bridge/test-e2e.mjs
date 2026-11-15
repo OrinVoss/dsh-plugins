@@ -71,7 +71,13 @@ if (!existsSync(join(HANDOFF_DIR, 'host.js'))) {
 // ── 搭临时环境 ───────────────────────────────────────────────────
 const root = mkdtempSync(join(tmpdir(), 'handoff-e2e-'))
 
-/** 把插件复制到临时目录，并塞一个 @deepseek-ai/dsh-llm 桩。 */
+/**
+ * 把插件复制到临时目录，并塞一个 @deepseek-ai/dsh-llm 桩。
+ *
+ * `name` 允许带层级：小星侧 host.js 里有 `import ... from '../../tools/trace-log.mjs'`
+ * （WP18 的统一 trace），所以它必须被放在临时目录的 `plugins/<name>/` 下，
+ * 好让 `../../tools` 正好落到我们 stage 出来的 `<tmp>/tools`，而不是真的 %TEMP%\tools。
+ */
 function stage(sourceDir, name, files) {
   const dir = join(root, name)
   mkdirSync(dir, { recursive: true })
@@ -90,8 +96,23 @@ function stage(sourceDir, name, files) {
   return dir
 }
 
-const studyDir = stage(HANDOFF_DIR, 'study', ['host.js', 'handoff-core.js'])
+const studyDir = stage(HANDOFF_DIR, join('plugins', 'study'), ['host.js', 'handoff-core.js'])
 const desktopDir = stage(HERE, 'desktop', ['host.js', 'bridge-core.js'])
+
+// 小星侧 host.js 静态 import `../../tools/trace-log.mjs`：测试自己把它 stage 进来，
+// 不依赖手工先复制到 %TEMP%\tools（BUG-021：新机器直接跑会先 ERR_MODULE_NOT_FOUND）。
+const traceSource = process.env.HANDOFF_TRACE_LOG
+  || join(HANDOFF_DIR, '..', '..', 'tools', 'trace-log.mjs')
+if (!existsSync(traceSource)) {
+  process.stdout.write(
+    `⚠️ 跳过：找不到 trace-log.mjs（${traceSource}）。\n` +
+      '   小星侧 host.js 需要它（WP18 统一 trace）；设 HANDOFF_TRACE_LOG 指向该文件后重试。\n',
+  )
+  removeTree(root)
+  process.exit(0)
+}
+mkdirSync(join(root, 'tools'), { recursive: true })
+cpSync(traceSource, join(root, 'tools', 'trace-log.mjs'))
 
 /**
  * 假 ctx：把注册、事件、注入、新建会话、标题、权限 preset 都记下来，别的什么都不做。
@@ -356,6 +377,7 @@ try {
     injectCooldownMs: 0,
     logFile: join(r1, 'study.log'),
     stateFile: join(r1, 'study-state.json'),
+    traceFile: join(r1, 'traces.jsonl'),
   })
   desktopHost.apply(desktop.ctx, {
     bridgeDir,
@@ -478,8 +500,14 @@ try {
   const sawDone = await until(() => study.injected.some((row) => String(row.message.content?.[0]?.text).includes('状态：done')))
   check('★ 小星侧把最终结果注入回自己的会话', sawDone)
   const doneInjection = study.injected.map((row) => String(row.message.content?.[0]?.text)).find((text) => text.includes('状态：done')) ?? ''
+  const resultMdFull = readText(join(taskDir1, '结果.md')).trim()
   check('★ 终态注入带结果.md 全文（不截断）', doneInjection.includes('结尾-END'))
+  check('★ 终态注入 = 结果.md 全文（逐字包含，且 >10000 字的正文一字不少）',
+    resultMdFull.length > 10_000 && doneInjection.includes(resultMdFull))
+  check('★ 终态注入没有"只留前 N 字"的截断提示', !doneInjection.includes('这里只留前'))
   check('★ 终态注入带交付物清单', doneInjection.includes('index.html') && doneInjection.includes('assets/cover.png'))
+  check('★ 终态注入的交付物清单带数量与逐条路径（2 个文件）',
+    doneInjection.includes('交付物（2 个文件') && doneInjection.includes('- index.html') && doneInjection.includes('- assets/cover.png'))
   check('终态注入说明"正文未截断"', doneInjection.includes('正文未截断'))
 
   // 第 3 个任务在有空位后被投递（排队不是丢弃）
@@ -528,6 +556,7 @@ try {
     selfApproveDailyLimit: 3,
     logFile: join(r2, 'study.log'),
     stateFile: join(r2, 'study-state.json'),
+    traceFile: join(r2, 'traces.jsonl'),
   })
   const requestHelp = study.tools.get('request_help')
   const approve = study.tools.get('request_help_approve')
@@ -616,7 +645,7 @@ try {
   const desktop = makeCtx()
   studyHost.apply(study.ctx, {
     bridgeDir, workspaceRoot: workspace, sessionId: STUDY_SID, pollIntervalMs: 60_000,
-    stateFile: join(r3, 'state.json'),
+    stateFile: join(r3, 'state.json'), traceFile: join(r3, 'traces.jsonl'),
   })
   desktopHost.apply(desktop.ctx, {
     bridgeDir, workspaceRoot: workspace, sessionPerTask: true, maxConcurrentTasks: 1,
@@ -715,6 +744,7 @@ try {
   studyHost.apply(study.ctx, {
     bridgeDir, workspaceRoot: workspace, sessionId: STUDY_SID, pollIntervalMs: 40,
     injectCooldownMs: 0, stateFile: join(r5, 'state.json'), logFile: join(r5, 'study.log'),
+    traceFile: join(r5, 'traces.jsonl'),
   })
   desktopHost.apply(desktop.ctx, {
     bridgeDir, sessionPerTask: false, sessionId: DESKTOP_SID, pollIntervalMs: 40,
@@ -754,6 +784,7 @@ try {
   studyHost.apply(study.ctx, {
     bridgeDir, workspaceRoot: workspace, sessionId: STUDY_SID, pollIntervalMs: 40,
     injectCooldownMs: 0, stateFile: join(r6, 'study-state.json'), logFile: join(r6, 'study.log'),
+    traceFile: join(r6, 'traces.jsonl'),
   })
   desktopHost.apply(desktop.ctx, {
     bridgeDir, workspaceRoot: workspace, sessionPerTask: true, maxConcurrentTasks: 1,
