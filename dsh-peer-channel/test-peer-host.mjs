@@ -48,13 +48,29 @@ const waitFor = async (fn, { timeoutMs = 2000, label = '条件' } = {}) => {
 /** 假 ctx：记下注册的工具定义，effect 立即执行（cordis 的 effect 本来就是跑一次）。 */
 function makeCtx() {
   const registered = []
+  const injected = []
+  const agent = {
+    session: { header: { id: 'session-peer-test' } },
+    followup(message) {
+      injected.push(message)
+    },
+  }
   return {
     registered,
+    injected,
     tools: {
       register(definition) {
         registered.push(definition)
         return () => {}
       },
+    },
+    sessionController: {
+      async resolveAgent(id) {
+        return id === 'session-peer-test' ? { agent } : { error: { message: 'no such session' } }
+      },
+    },
+    sessions: {
+      async flush() {},
     },
     effect(fn) {
       fn()
@@ -62,10 +78,10 @@ function makeCtx() {
   }
 }
 
-const call = (ctx, name, args = {}) => {
+const call = (ctx, name, args = {}, exec = undefined) => {
   const tool = ctx.registered.find((def) => def.name === name)
   if (!tool) throw new Error(`工具没注册：${name}`)
-  return tool.execute(args)
+  return tool.execute(args, exec)
 }
 
 console.log('DSH 对等通道 · 宿主接线自检\n')
@@ -209,6 +225,17 @@ check('inbox 文本带本地时间', /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(
 
 const after = await call(ctx, 'dsh_peer_status')
 check('status 显示已收条数', /已收（inbox）：1 条/.test(after.text), after.text)
+
+// 注入：先在一个带 session 的 exec 里调用 tool 绑定目标，再让对端发一条
+const exec = { agent: { session: { header: { id: 'session-peer-test' } } } }
+await call(ctx, 'dsh_peer_status', {}, exec)
+const env2 = makeEnvelope({ type: 'relay', from: 'dsh', to: 'dsh', seq: ++bSeq, payload: undefined })
+const inner2 = { k: PEER_MESSAGE_KIND, d: { text: '注入到上下文的测试消息', sentAt: Date.now() } }
+env2.payload = sealMessage(sessionKeyB, inner2, env2)
+socketB.send(JSON.stringify(env2))
+check('对端消息自动注入目标会话', await waitFor(() => ctx.injected.some((m) =>
+  JSON.stringify(m).includes('注入到上下文的测试消息')
+), { label: '注入' }), `${ctx.injected.length} 条注入`)
 
 // 落盘校验：host 的 onInner 真的写了 store
 check('消息落在 peer.sqlite3 的 messages 表', readInbox(storeA).some((entry) => entry.text === '从对端来的消息'))

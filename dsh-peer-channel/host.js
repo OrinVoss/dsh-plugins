@@ -22,14 +22,16 @@
  *
  * ## 刻意没做的
  *
- * 1. **不注入 DSH 会话** —— 对端的消息只落 inbox，等智能体自己 `dsh_peer_inbox` 读。
- *    自动注入要拿 `sessionController` + 选会话，属于另一步（见 README「后续」）。
+ * 1. **自动注入** —— 在某个对话里调用过任意 peer 工具后，该对话就记为目标会话；
+ *    对端新消息落 inbox 后会用 `sessionController.resolveAgent` + `followup` 注入这个对话。
+ *    未绑定会话时仍只落 inbox，不猜、不群发。
  * 2. **不改 profile** —— 这个包只是仓库里的交付物，暂不装进任何 profile。
  * 3. **不管手机通道** —— 手机配对/收发一行没动；DSH 配对是服务端的独立关系。
  */
 
 import { appendFileSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
+
 
 import { deriveSessionKey } from './lib/crypto.js'
 import { createRelay } from './lib/relay.js'
@@ -62,7 +64,7 @@ export const name = 'dsh-peer-channel'
  * ⚠️ 函数式插件的 `inject` 是**模块级导出**（不是 `apply.inject`）——
  * 写错时症状是插件能加载、一用工具就抛 `cannot get property "tools" without inject`。
  */
-export const inject = ['tools']
+export const inject = ['tools', 'sessionController', 'sessions']
 
 const DEFAULTS = {
   /** 身份/私钥/落盘库在哪。**不进 git、不传服务器**。 */
@@ -77,6 +79,8 @@ const DEFAULTS = {
   heartbeatIntervalMs: 30_000,
   reconnectMinMs: 1_000,
   reconnectMaxMs: 60_000,
+  /** 固定注入目标会话 id；空 = 用最近调用过 peer 工具的那个对话。 */
+  sessionId: '',
   /** 日志。空 = 不写文件。 */
   logFile: '',
   /**
@@ -129,6 +133,86 @@ export function apply(ctx, rawConfig = {}) {
   let store = null
   let relay = null
   let lastError = ''
+
+  /** 目标会话落盘键：哪个对话调用过 peer 工具，就注入哪个对话。 */
+  const INJECT_SESSION_KEY = 'peer.injectSessionId'
+
+  /** 工具执行上下文里的会话 id（memory / handoff 同一口径）。 */
+  function execSessionId(exec) {
+    const session = exec?.agent?.session
+    if (!session) return ''
+    return String(session.header?.id ?? session.id ?? '').trim()
+  }
+
+  /** 记住调用工具的那个对话；后续对端消息注入它。 */
+  function rememberSession(exec) {
+    const id = execSessionId(exec)
+    if (!id) return
+    try {
+      const st = getStore()
+      if (st.get(INJECT_SESSION_KEY) !== id) {
+        st.set(INJECT_SESSION_KEY, id)
+        log(`对端消息注入目标已绑定到会话 ${id}`)
+      }
+    } catch (error) {
+      log(`记录注入目标失败：${error?.message}`)
+    }
+  }
+
+  /**
+   * 构造 DSH user message。
+   *
+   * 生产环境从 DSH 的 `@deepseek-ai/dsh-llm` 取官方工厂；测试环境没有这个包，
+   * 退化成同形状对象（有 id/role/content/source），保证 host 测试可独立跑。
+   */
+  async function createPeerUserMessage({ content, source }) {
+    try {
+      const mod = await import('@deepseek-ai/dsh-llm')
+      if (typeof mod.createUserMessage === 'function') return mod.createUserMessage({ content, source })
+    } catch {
+      /* 测试环境没有 DSH 包 */
+    }
+    return {
+      id: `peer-msg-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 10)}`,
+      role: 'user',
+      content,
+      source,
+      createdAt: Date.now(),
+    }
+  }
+
+  /** 把已落盘的对端消息注入目标对话；失败只记日志，不碰 relay。 */
+  async function injectIncoming(inner, env) {
+    const text = String(inner?.d?.text ?? '').trim()
+    if (!text) return
+    const target = getStore().get(INJECT_SESSION_KEY) || String(config.sessionId ?? '').trim()
+    if (!target) {
+      log('收到对端消息，但当前没有绑定注入会话（在目标对话里调用一次 dsh_peer_status 即可绑定）')
+      return
+    }
+    if (!ctx.sessionController || !ctx.sessions) {
+      log('收到对端消息，但 sessionController/sessions 不可用，只落 inbox')
+      return
+    }
+    try {
+      const resolved = await ctx.sessionController.resolveAgent(target)
+      const agent = resolved?.agent ?? resolved
+      if (!agent?.followup) {
+        log(`注入失败：resolveAgent 没给出可用的 agent（${target}）`)
+        return
+      }
+      const peerId = String(loadPeer(dataDir)?.peerDeviceId ?? '对端')
+      const message = await createPeerUserMessage({
+        content: [{ type: 'text', text: `【DSH 对端 ${peerId}】\n${text}` }],
+        source: { kind: 'dsh-peer' },
+      })
+      agent.followup(message)
+      if (typeof ctx.sessions.flush === 'function') await ctx.sessions.flush(agent.session)
+      log(`对端消息已注入会话 ${target}（${text.length} 字）`)
+    } catch (error) {
+      log(`注入对端消息失败（${target}）：${error?.message}`)
+    }
+  }
 
   /** 懒开落盘库：没配对时不该因为打不开文件就整插件失败。 */
   function getStore() {
@@ -189,6 +273,7 @@ export function apply(ctx, rawConfig = {}) {
               peerDeviceId: peer.peerDeviceId ?? '',
             })
             log(`收到对端消息 ${inserted ? '（新）' : '（重复，已忽略）'}：${String(inner?.d?.text ?? '').slice(0, 60)}`)
+            if (inserted) void injectIncoming(inner, env)
           } catch (error) {
             log(`落盘对端消息失败：${error?.message}`)
           }
@@ -254,8 +339,9 @@ export function apply(ctx, rawConfig = {}) {
           },
         },
         timeoutMs: TOOL_TIMEOUT_MS,
-        async execute(args = {}) {
+        async execute(args = {}, exec) {
           try {
+            rememberSession(exec)
             const serverUrl = String(args.serverUrl ?? '').trim() || String(config.serverUrl ?? '').trim()
             const bootstrapToken = String(args.bootstrapToken ?? '').trim() || String(config.bootstrapToken ?? '').trim()
             if (!serverUrl) return { text: '发起配对失败：没有 serverUrl（工具参数或 cordis 配置里给一个，形如 wss://host/v1/ws）' }
@@ -305,8 +391,9 @@ export function apply(ctx, rawConfig = {}) {
           },
         },
         timeoutMs: TOOL_TIMEOUT_MS,
-        async execute(args = {}) {
+        async execute(args = {}, exec) {
           try {
+            rememberSession(exec)
             const serverUrl = String(args.serverUrl ?? '').trim() || String(config.serverUrl ?? '').trim()
             const bootstrapToken = String(args.bootstrapToken ?? '').trim() || String(config.bootstrapToken ?? '').trim()
             if (!serverUrl) return { text: '认领失败：没有 serverUrl（工具参数或 cordis 配置里给一个，形如 wss://host/v1/ws）' }
@@ -352,8 +439,9 @@ export function apply(ctx, rawConfig = {}) {
           },
         },
         timeoutMs: TOOL_TIMEOUT_MS,
-        async execute(args = {}) {
+        async execute(args = {}, exec) {
           try {
+            rememberSession(exec)
             const peer = loadPeer(dataDir)
             if (!peer) return { text: '发送失败：还没配对（先 dsh_peer_pair_start 或 dsh_peer_pair_claim）' }
             const message = makePeerMessage(args.text)
@@ -392,8 +480,9 @@ export function apply(ctx, rawConfig = {}) {
           },
         },
         timeoutMs: TOOL_TIMEOUT_MS,
-        async execute(args = {}) {
+        async execute(args = {}, exec) {
           try {
+            rememberSession(exec)
             const entries = readInbox(getStore(), {
               limit: Number(args.limit) || 20,
               hours: Number(args.hours) || 0,
@@ -417,8 +506,9 @@ export function apply(ctx, rawConfig = {}) {
           '如果本机有进行中的配对码，会顺手向服务器查一次状态 —— 对方已认领时自动落盘对端公钥。',
         parameters: { type: 'object', additionalProperties: false, properties: {} },
         timeoutMs: TOOL_TIMEOUT_MS,
-        async execute() {
+        async execute(_args = {}, exec) {
           try {
+            rememberSession(exec)
             // 发起方的配对收尾就靠这里：有活码就去问一次服务器
             let pairingNote = ''
             try {

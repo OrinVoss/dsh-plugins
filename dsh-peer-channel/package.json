@@ -1,6 +1,6 @@
 {
   "name": "dsh-peer-channel",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "private": true,
   "description": "DSH↔DSH 对等通道（方案 B）：自包含复用手机通道的 E2E/协议/重连/outbox，通过中继服务器互相发消息。",
   "type": "module",
