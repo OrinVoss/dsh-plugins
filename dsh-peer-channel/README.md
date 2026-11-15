@@ -5,7 +5,7 @@
 设计文档：[`docs/02-方案与设计/DSH对等通道-方案B.md`](../../docs/02-方案与设计/DSH对等通道-方案B.md)
 服务端契约：[`server/internal/pair/pair.go`](../../server/internal/pair/pair.go)（`/v1/dsh/pair/start|claim|status`，commit `1e242cd`）
 
-> ⚠️ **本包暂不装进任何 profile。** 它只是仓库里的交付物：服务端已就绪，客户端等联调后再上线。
+> 本包可装到任意 DSH profile；安装与配对步骤见同目录的 `使用说明.md`。
 > 装上之后会多 5 个工具、多一条 WSS 长连接（有身份+配对才会连）。
 
 ## 工具（5 个）
@@ -55,8 +55,7 @@
 内层消息类型 `dsh.peer.message` 只在对等通道的校验器里（`peer-core.js` 的 `validatePeerInner`），
 **没有加进 protocol.js 的白名单** —— 手机通道的 36 种类型一个没变，测试锁着。
 
-> ⚠️ 因为跨目录 import，这个包**不能单独 npm 安装**：必须与 `dsh-xiaoxing-phone` 同级放在仓库里。
-> 真要发布，应把共用模块抽成包，而不是复制一份。
+> 依赖的 crypto/protocol/relay/store 已复制到 `lib/`，本包**自包含**，不依赖 study-kit 里的手机插件。
 
 ## 配一张网（联调时怎么用）
 
@@ -94,7 +93,7 @@ node plugins/dsh-xiaoxing-phone/test-relay-reconnect.mjs
 
 1. **不注入 DSH 会话**：对端消息只落 inbox，等智能体自己调 `dsh_peer_inbox`。
    要自动送进某个会话，得拿 `sessionController` + 选会话，属于另一个决定（也会改工具面/运行时行为）。
-2. **只装主 DSH**：本包已装 `desktop` profile；小星 `study` 未动。
+2. **工具面刷新**：装完必须重启 DSH，并**新开一个对话**；旧对话不会刷新工具列表。
 3. **不做 DSH↔手机混聊**：服务端按 `paired_with` 投递，手机侧只认自己的配对。
 4. **证书 pin**：沿用现有 TODO 119 的缺口，不因新通道自动解决。
 
