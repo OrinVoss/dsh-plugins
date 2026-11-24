@@ -1,0 +1,18 @@
+# dsh-progress —— 组合包（bundle）自己的 patch 层。
+#
+# profile 的 `dsh.profile.bundles` 里列出本包名；这一行由本文件声明，
+# profile 自己的 cordis.patch.yml 不要再 insert 同一个 id（会加载两遍）。
+#
+# 用户仍可在 profile patch 里按 `id: progress` 覆盖 config 或 `disabled: true`。
+- insert:
+    - id: progress
+      name: dsh-progress
+      config:
+        # 关掉后既不注册工具也不注入提示段（等价于停用本插件，但保留在插件页里）。
+        enabled: true
+        # 是否往系统提示里加那段「进度上报」规则。关掉只留工具（模型得被明确要求才会用）。
+        prompt: true
+        # 提示段在系统提示里的排序位置：520 紧跟在 PLAN_POLICY(500) 之后、TEAM_POLICY(600) 之前。
+        sectionOrder: 520
+        # 卡片里最多渲染几条要点（模型给多了会被截断，避免一张卡撑满屏幕）。
+        maxItems: 6

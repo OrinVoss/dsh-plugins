@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Progress reports",
+    "description": "Stage progress cards: the model calls report_progress at stage boundaries and the transcript shows status, key points, and next steps."
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "进度上报",
+    "description": "阶段进度卡：模型在阶段边界调用 report_progress，对话流里显示状态点、要点与下一步。"
+  }
+}
