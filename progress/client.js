@@ -13,7 +13,11 @@ window.__ModuleLoader__.load({
     // 卡片视觉对齐官方：底色用 layer-1、描边 0.5px 的 border-l1、圆角走 radius-lg，
     // 字号/颜色全部用主题 token，皮肤（dsh-skins 覆盖 --dsw-skin-*）也能跟着变。
     const CSS = [
-      '.dsh-progress-card{margin:2px 0;padding:9px 12px 10px 13px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-layer-1);box-sizing:border-box;max-width:100%;font-family:var(--dsw-skin-font,var(--dsw-font-family));color:var(--dsw-alias-label-primary)}',
+      '.dsh-progress-card{position:relative;overflow:hidden;margin:2px 0;padding:10px 12px 11px 15px;border:.5px solid var(--dsw-alias-border-l1);border-radius:var(--dsw-radius-lg,12px);background:var(--dsw-alias-bg-layer-1);box-sizing:border-box;max-width:100%;font-family:var(--dsw-skin-font,var(--dsw-font-family));color:var(--dsw-alias-label-primary)}',
+      // 左侧 2px 状态色条：扫读时不用看圆点就知道完成 / 进行中 / 阻塞。
+      '.dsh-progress-card::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--dsw-alias-state-success-primary)}',
+      '.dsh-progress-card[data-status="running"]::before{background:var(--dsw-alias-brand-primary)}',
+      '.dsh-progress-card[data-status="blocked"]::before{background:var(--dsw-alias-state-warn-primary)}',
       '.dsh-progress-head{display:flex;align-items:center;gap:8px;min-height:20px}',
       '.dsh-progress-dot{width:7px;height:7px;border-radius:50%;flex:none;background:var(--dsw-alias-state-success-primary)}',
       '.dsh-progress-card[data-status="running"] .dsh-progress-dot{background:var(--dsw-alias-brand-primary);box-shadow:0 0 0 0 var(--dsw-alias-brand-primary);animation:dsh-progress-pulse 1.6s ease-out infinite}',
