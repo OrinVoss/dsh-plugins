@@ -22,8 +22,9 @@ const DEFAULT_PROMPT = [
   '',
   '长任务里用 `report_progress` 向用户报阶段进度。它是过程可见性，**不替代**最终回答。',
   '',
-  '- 时机：每完成一个可验证的阶段（「扫描完毕」「修复完成」「构建通过」），或连续 3–5 个工具调用之后。',
+  '- 时机：每完成一个可验证的阶段（「扫描完毕」「修复完成」「构建通过」），或**每 3–4 个工具调用**报一次。',
   '  不要每调用一个工具就报；一两步就能交付的短任务不必报。',
+  '  宿主会在**连续 4 次工具调用**没上报时提醒你——收到提醒就先补一张卡再继续。',
   '- `title`：一句话概括**刚完成**的事，用完成态（如「297 条公式核对完毕，0 结构错误」），≤30 字；',
   '  不要写「继续处理中」这类空话。',
   '- `items`：2–4 条结论与关键数字，每条 ≤40 字。不要复述命令、日志或计划步骤。',
@@ -114,6 +115,118 @@ function buildTool(maxItems) {
   })
 }
 
+const NUDGE_SOURCE_KIND = 'progress-nudge'
+
+/**
+ * 每会话的「距上次上报过了几次工具调用」计数器。
+ *
+ * 纯逻辑、不碰 ctx，便于自检直接构造场景测：
+ *   record(sid,'grep') ×4 → take(sid,4) === 4 并把计数清零；
+ *   record(sid,'report_progress') 立刻把计数清零（上报过就不算漏报）。
+ */
+function createTracker() {
+  const sinceReport = new Map()
+  return {
+    record(sessionId, toolName) {
+      if (typeof sessionId !== 'string' || sessionId === '') return
+      if (toolName === TOOL_NAME) {
+        sinceReport.set(sessionId, 0)
+        return
+      }
+      sinceReport.set(sessionId, (sinceReport.get(sessionId) || 0) + 1)
+    },
+    pending(sessionId) {
+      return sinceReport.get(sessionId) || 0
+    },
+    /** 达到阈值就取走计数（清零并返回 n），否则返回 0 —— 取走即冷却，不会每步都催。 */
+    take(sessionId, threshold) {
+      const n = sinceReport.get(sessionId) || 0
+      if (!(threshold > 0) || n < threshold) return 0
+      sinceReport.set(sessionId, 0)
+      return n
+    },
+    forget(sessionId) {
+      sinceReport.delete(sessionId)
+    }
+  }
+}
+
+function nudgeText(n) {
+  return [
+    `〔进度提醒〕本会话已连续 ${n} 次工具调用没有上报进度。`,
+    '现在先调用 `report_progress` 汇报当前阶段（title 用完成态一句话、items 给 2–4 条结论与数字、status 视情况填 done/running/blocked），再继续干活。',
+    '如果只剩一两步就收尾，可以跳过这条提醒直接交付。'
+  ].join('')
+}
+
+function sessionIdOfSession(session) {
+  if (!session) return ''
+  const header = session.header || session
+  return String((header && header.id) || '')
+}
+
+function sessionIdOfAgent(agent) {
+  return agent && agent.session ? sessionIdOfSession(agent.session) : ''
+}
+
+/**
+ * 造一条 DSH user message。
+ *
+ * 生产环境优先用官方工厂（`@deepseek-ai/dsh-llm` 的 createUserMessage）；
+ * 解析不到时退化成同形状对象（有 id/role/content/source），保证在任何 profile 里都能用。
+ */
+async function makeUserMessage({ content, source }) {
+  try {
+    const mod = await import('@deepseek-ai/dsh-llm')
+    if (typeof mod.createUserMessage === 'function') return mod.createUserMessage({ content, source })
+  } catch (_) { /* 没有这个包就用下面的兜底 */ }
+  return {
+    id: `progress-nudge-${Date.now().toString(36)}-${Math.random().toString(16).slice(2, 10)}`,
+    role: 'user',
+    content,
+    source,
+    createdAt: Date.now()
+  }
+}
+
+/** 注册「连续 N 次工具调用没上报就提醒」的规则。 */
+function installNudge(ctx, threshold) {
+  const tracker = createTracker()
+  ctx.inject(['sessions', 'agents'], (scoped) => {
+    try {
+      scoped.on('session/event', (session, event) => {
+        try {
+          if (!event || event.type !== 'tool/call') return
+          const name = event.data && event.data.name
+          tracker.record(sessionIdOfSession(session), typeof name === 'string' ? name : '')
+        } catch (_) { /* 计数失败不能影响会话 */ }
+      })
+
+      scoped.on('agent/pre-step', async (payload, next) => {
+        const decision = await next()
+        try {
+          if (!decision || decision.kind === 'reject') return decision
+          const count = tracker.take(sessionIdOfAgent(payload && payload.agent), threshold)
+          if (count === 0) return decision
+          const message = await makeUserMessage({
+            content: [{ type: 'text', text: nudgeText(count) }],
+            source: { kind: NUDGE_SOURCE_KIND, form: 'instructions' }
+          })
+          return { ...decision, messages: [...(decision.messages || []), message] }
+        } catch (err) {
+          ctx.logger.warn('dsh-progress: 进度提醒注入失败（本轮跳过）: %o', err)
+          return decision
+        }
+      })
+
+      ctx.logger.info('dsh-progress: 进度提醒已启用（连续 %d 次工具调用无上报时提醒一次）', threshold)
+    } catch (err) {
+      // 事件注册失败也不能带崩工具本身
+      ctx.logger.warn('dsh-progress: 进度提醒注册失败（工具仍可用）: %o', err)
+    }
+  })
+}
+
 function applyInner(ctx, config) {
   const cfg = config && typeof config === 'object' ? config : {}
   if (cfg.enabled === false) {
@@ -129,6 +242,13 @@ function applyInner(ctx, config) {
     () => ctx.tools.register(buildTool(maxItems)),
     'dsh-progress: report_progress'
   )
+
+  if (cfg.nudge !== false) {
+    const threshold = Number.isFinite(cfg.nudgeAfterTools) && cfg.nudgeAfterTools > 0
+      ? Math.floor(cfg.nudgeAfterTools)
+      : 4
+    installNudge(ctx, threshold)
+  }
 
   if (cfg.prompt !== false) {
     const order = Number.isFinite(cfg.sectionOrder) ? cfg.sectionOrder : 520
@@ -157,5 +277,5 @@ module.exports = {
     return applyInner(ctx, config)
   },
   // 供自检直接调用（不经过 cordis）
-  _internal: { buildTool, DEFAULT_PROMPT, TOOL_NAME, SECTION_NAME, oneLine }
+  _internal: { buildTool, DEFAULT_PROMPT, TOOL_NAME, SECTION_NAME, oneLine, createTracker, nudgeText }
 }

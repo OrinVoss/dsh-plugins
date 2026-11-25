@@ -110,6 +110,34 @@ check('客户端注册', () => {
   assert(/try\s*\{\s*[\s\S]*?report\('register', err\)/.test(client), '注册必须 try/catch，不能把异常抛进 boot')
 })
 
+check('进度提醒（规则驱动）', () => {
+  const { createTracker, nudgeText } = host._internal
+  const t = createTracker()
+  t.record('s1', 'grep')
+  t.record('s1', 'read')
+  t.record('s1', 'bash')
+  assert(t.pending('s1') === 3, '应累计 3 次')
+  assert(t.take('s1', 4) === 0, '未到阈值不该提醒')
+  t.record('s1', 'edit')
+  assert(t.take('s1', 4) === 4, '到阈值应提醒一次')
+  assert(t.pending('s1') === 0, '提醒后清零（冷却，不会每步都催）')
+  t.record('s1', 'read')
+  t.record('s1', 'report_progress')
+  assert(t.pending('s1') === 0, '上报本身应把计数清零')
+  t.record('s1', 'grep')
+  t.forget('s1')
+  assert(t.pending('s1') === 0, 'forget 应清掉会话计数')
+
+  const text = nudgeText(4)
+  assert(text.includes('4 次') && text.includes('report_progress'), '提醒文案要点名工具与次数')
+  assert(text.length < 220, '提醒文案过长（会进上下文）')
+
+  const src = read('host.js')
+  assert(src.includes("scoped.on('agent/pre-step'"), '必须挂在 agent/pre-step 上才会在下一步生效')
+  assert(src.includes("scoped.on('session/event'"), '必须挂 session/event 才能数工具调用')
+  assert(/if \(cfg\.nudge !== false\)/.test(src), '要有 nudge 开关')
+})
+
 check('编码与换行', () => {
   for (const file of ['host.js', 'client.js', 'cordis.patch.yml', 'package.json']) {
     const raw = fs.readFileSync(path.join(ROOT, file))
