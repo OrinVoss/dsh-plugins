@@ -1,6 +1,6 @@
 {
   "name": "dsh-progress",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "description": "进度上报：模型在阶段边界调用 report_progress，对话流里渲染成一张进度卡（状态点 / 标题 / 要点 / 下一步 / 时间）。",
   "icon": "./icon.svg",

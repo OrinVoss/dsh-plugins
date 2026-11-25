@@ -44,6 +44,30 @@ plugin_manager install_bundle  target = C:\Users\17040\.dsh\plugins\progress
 | `prompt` | `true` | 是否注入「进度上报」提示段；关掉只留工具 |
 | `sectionOrder` | `520` | 提示段在系统提示里的排序（PLAN_POLICY=500、TEAM_POLICY=600） |
 | `maxItems` | `6` | 卡片最多渲染几条要点 |
+| `nudge` | `true` | 规则驱动的进度提醒（见下节） |
+| `nudgeScore` | `6` | 累积多少「工作量」才按量提醒 |
+| `nudgeQuietMs` | `180000` | 距上次汇报超过这么久（且有 ≥2 分工作量）就按时间提醒 |
+
+## 提醒规则（确定性规则，不调用模型）
+
+宿主会数工具调用，按**权重**累积「工作量」，然后按四种理由之一提醒：
+
+| 权重 | 工具 |
+| --- | --- |
+| 3 | `write` / `edit` / `apply_patch`（产出） |
+| 2 | `bash` / `pwsh` / `terminal_*` / `job_*` / `subagent*` / `workflow` / `web_*` |
+| 1 | 其余（`read` / `grep` / `glob` / `todo_write`…） |
+
+| 触发 | 条件 |
+| --- | --- |
+| `errors` | 连续 ≥3 次工具调用失败 → 顺手让它用 `blocked` 报卡点 |
+| `after-edit` | **两次**写盘 + 总分 ≥4 → 改完文件是天然上报点（只改一个文件不催，避免噪音） |
+| `time` | 距上次汇报 ≥3 分钟，且期间 ≥2 分工作量（从未汇报过则从会话首次活动算起） |
+| `weight` | 累积 ≥`nudgeScore`（默认 6） |
+
+防噪设计：至少 2 次工具调用才提醒；两次提醒间隔 ≥30 秒；提醒后计数清零、`needScore` 每次 +1（上限 10）做**自适应退避**；`agent/turn-stopping` 之后不再催；模型一调 `report_progress` 就全部清零并把退避复位。
+
+提醒文案按理由变化（「刚改完文件」「已经 4 分钟没汇报」「连续 3 次失败」…），同一轮里重复提醒会标「第 N 次」。它在对话里渲染成「上下文注入 · progress-nudge」的折叠行，不是用户气泡。
 
 在 profile 的 `cordis.patch.yml` 里按 `id: progress` 覆盖即可。
 

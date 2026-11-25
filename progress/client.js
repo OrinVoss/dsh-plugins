@@ -7,7 +7,7 @@ window.__ModuleLoader__.load({
     const react = require('react')
     const h = react.createElement
 
-    const VERSION = '0.1.2'
+    const VERSION = '0.1.3'
     const TOOL_KEY = 'report_progress'
 
     // 卡片视觉对齐官方：底色用 layer-1、描边 0.5px 的 border-l1、圆角走 radius-lg，

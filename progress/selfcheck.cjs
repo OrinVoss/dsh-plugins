@@ -110,32 +110,84 @@ check('客户端注册', () => {
   assert(/try\s*\{\s*[\s\S]*?report\('register', err\)/.test(client), '注册必须 try/catch，不能把异常抛进 boot')
 })
 
-check('进度提醒（规则驱动）', () => {
-  const { createTracker, nudgeText } = host._internal
-  const t = createTracker()
-  t.record('s1', 'grep')
-  t.record('s1', 'read')
-  t.record('s1', 'bash')
-  assert(t.pending('s1') === 3, '应累计 3 次')
-  assert(t.take('s1', 4) === 0, '未到阈值不该提醒')
-  t.record('s1', 'edit')
-  assert(t.take('s1', 4) === 4, '到阈值应提醒一次')
-  assert(t.pending('s1') === 0, '提醒后清零（冷却，不会每步都催）')
-  t.record('s1', 'read')
-  t.record('s1', 'report_progress')
-  assert(t.pending('s1') === 0, '上报本身应把计数清零')
-  t.record('s1', 'grep')
-  t.forget('s1')
-  assert(t.pending('s1') === 0, 'forget 应清掉会话计数')
+check('进度提醒（规则引擎）', () => {
+  const { createNudgeEngine, nudgeText, weightOf } = host._internal
+  const T0 = 1_000_000_000_000
 
-  const text = nudgeText(4)
-  assert(text.includes('4 次') && text.includes('report_progress'), '提醒文案要点名工具与次数')
-  assert(text.length < 220, '提醒文案过长（会进上下文）')
+  // 权重：写盘最重，命令次之，读最轻；上报自己不计分
+  assert(weightOf('write') === 3 && weightOf('edit') === 3 && weightOf('apply_patch') === 3, '写盘类应权重 3')
+  assert(weightOf('bash') === 2 && weightOf('subagent') === 2, '命令/子代理应权重 2')
+  assert(weightOf('grep') === 1 && weightOf('read') === 1, '读类应权重 1')
+  assert(weightOf('report_progress') === 0, '上报不计分')
 
+  // 1) 连续轻读不催：4 次 grep = 4 分 < 6
+  const light = createNudgeEngine({ now: () => T0 })
+  for (let i = 0; i < 4; i++) light.recordCall('s', 'grep')
+  assert(light.evaluate('s', T0).fire === false, '连续轻读不该打断')
+
+  // 2) 只改一个文件不催（防噪音），两次写盘才触发 after-edit
+  const single = createNudgeEngine({ now: () => T0 })
+  single.recordCall('s', 'grep')
+  single.recordCall('s', 'edit')
+  assert(single.evaluate('s', T0).fire === false, '只改一个文件不该打断')
+
+  const edit = createNudgeEngine({ now: () => T0 })
+  edit.recordCall('s', 'grep')
+  edit.recordCall('s', 'edit')
+  edit.recordCall('s', 'edit')
+  const v1 = edit.evaluate('s', T0)
+  assert(v1.fire === true && v1.reason === 'after-edit', '两次写盘应触发 after-edit')
+
+  // 3) 冷却：30s 内不重复催；退避：needScore 变大
+  edit.recordCall('s', 'edit')
+  edit.recordCall('s', 'edit')
+  assert(edit.evaluate('s', T0 + 1000).fire === false, '最短间隔内不该再催')
+  assert(edit.peek('s').needScore > 6, '提醒后 needScore 应递增（自适应退避）')
+
+  // 4) 连续失败 → errors 理由
+  const failing = createNudgeEngine({ now: () => T0 })
+  for (let i = 0; i < 3; i++) failing.recordCall('s', 'bash')
+  for (let i = 0; i < 3; i++) failing.recordResult('s', true)
+  const v2 = failing.evaluate('s', T0)
+  assert(v2.fire === true && v2.reason === 'errors', '连续失败应触发 errors')
+
+  // 5) 时间触发：距上次汇报 3 分钟 + 2 分工作量
+  const slow = createNudgeEngine({ now: () => T0 })
+  slow.recordReport('s')
+  slow.recordCall('s', 'read')
+  slow.recordCall('s', 'read')
+  const v3 = slow.evaluate('s', T0 + 200000)
+  assert(v3.fire === true && v3.reason === 'time' && v3.minutes >= 3, '超时应有 time 触发')
+
+  // 6) 上报清零 + 退避复位
+  const reset = createNudgeEngine({ now: () => T0 })
+  reset.recordCall('s', 'write')
+  reset.recordCall('s', 'write')
+  reset.recordCall('s', 'report_progress')
+  assert(reset.peek('s').score === 0 && reset.peek('s').calls === 0, '上报应清零')
+  assert(reset.peek('s').needScore === 6, '上报应复位退避')
+
+  // 7) 一轮收尾时不催
+  const stopping = createNudgeEngine({ now: () => T0 })
+  stopping.recordCall('s', 'write')
+  stopping.recordCall('s', 'write')
+  stopping.noteTurnStopping('s')
+  assert(stopping.evaluate('s', T0).fire === false, 'turn-stopping 后不该催')
+
+  // 8) 文案：分理由 + 第 N 次加重；长度可控
+  const t1 = nudgeText(v1)
+  assert(t1.includes('report_progress'), '文案要点名工具')
+  assert(t1.includes('天然的上报点'), 'after-edit 文案应说明理由')
+  assert(nudgeText({ ...v2, attempt: 2 }).includes('第 2 次'), '反复提醒应加重语气')
+  assert(t1.length < 260, '文案过长（会进上下文）：' + t1.length)
+
+  // 9) 接线检查
   const src = read('host.js')
-  assert(src.includes("scoped.on('agent/pre-step'"), '必须挂在 agent/pre-step 上才会在下一步生效')
-  assert(src.includes("scoped.on('session/event'"), '必须挂 session/event 才能数工具调用')
+  for (const hook of ["scoped.on('agent/pre-step'", "scoped.on('session/event'", "scoped.on('agent/turn-stopping'"]) {
+    assert(src.includes(hook), '缺事件接线：' + hook)
+  }
   assert(/if \(cfg\.nudge !== false\)/.test(src), '要有 nudge 开关')
+  assert(src.includes("event.type === 'tool/result'"), '要读 tool/result 才能感知失败')
 })
 
 check('编码与换行', () => {
