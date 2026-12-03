@@ -508,6 +508,8 @@ export function createRunner(options) {
 
   /** 挑一条能投的：没做完、批准过、先来先做。 */
   function pickCandidate() {
+    // approvalsPending 是**当前值**，不是累计计数器：每轮先归零再数。
+    stats.approvalsPending = 0
     for (const entry of scanInbox(dirs)) {
       const task = entry.task
       const outbox = readOutbox(task.taskId)
@@ -1142,6 +1144,8 @@ export function createTaskRunner(options) {
    * `paused` / `failed` 只能通过 `continue` 续上（同一会话），绝不自动重投。
    */
   function pickCandidate() {
+    // 同上：心跳里的 approvalsPending 必须是当前待批数，不能每 tick 累加。
+    stats.approvalsPending = 0
     for (const entry of scanInbox(dirs)) {
       const task = entry.task
       if (actives.has(task.taskId) || starting.has(task.taskId)) continue
