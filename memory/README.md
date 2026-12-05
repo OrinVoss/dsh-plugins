@@ -24,10 +24,19 @@ DSH 原本没有记忆功能：会话日志只是历史记录，`AGENTS.md` 只�
 ├── user-identity.md                   根级条目
 ├── preferences/…                      按主题分子目录，与 Z code 完全一致
 ├── tools/…
-└── projects/<工作区键>/                项目级记忆（只对某个 cwd 成立）
-    ├── MEMORY.md                      项目索引
+├── projects/<工作区键>/                项目级记忆（只对某个 cwd 成立）
+│   ├── MEMORY.md                      项目索引
+│   └── <条目>.md
+└── agents/<agent-id>/                 Agent 专属分区（只对这个 Agent 成立，0.5.0 起）
+    ├── MEMORY.md                      分区索引
     └── <条目>.md
 ```
+
+记忆分三个板块：**全局**（换任何工作区、换任何 Agent 都成立）、**项目**（只对当前工作区成立）、
+**Agent 专属**（只对一个 Agent 的架构/配置/运维成立——如 DSH 插件与 DSH 本身的记忆在 `agents/dsh/`）。
+每个 Agent 的分区由它自己的入口声明：DSH 插件用配置 `agentId`（默认 `dsh`），其他 Agent 走 MCP 时用
+`--agent <id>` 启动参数（见 §15）。条目 name 跨板块不变，`[[双链]]` 与 `memory_read` 的 auto 顺序
+（项目 → Agent 专属 → 全局）保证搬家后引用不断。
 
 工作区键 = `<目录名 slug>-<规范化 cwd 的 sha1 前 16 位>`，例如 `deepseek-harness-71e9342bec5e8de1`——和 Z code 的 `projects/paper-71e9342bec5e8de1` 同一套规则。
 
@@ -638,3 +647,56 @@ brief 3.4KB / **分组标记 2.6KB** / 固定语法 2.1KB —— 其中两处是
 - **为什么语义问题不能自动修**：`memory_write` 只有"追加"和"整条覆盖"，没有合并原语；哪两条该并、
   两套数字该信哪套，需要判断。2026-10-04 那次全库修复就是人工判断的结果：llama.cpp 簇 5 条并成 3 条、
   硬件簇 2 条并成 1 条、`gpu-mode-do-not-hardcode` 并入预算条、项目条升全局。
+
+## 15. MCP：把记忆库暴露给任意 Agent（0.5.0 起）
+
+`mcp.js` 是一个**零依赖**的 MCP stdio server（手写换行分隔的 JSON-RPC 2.0，不装任何 npm 包），
+让电脑上任何一个支持 MCP 的 Agent（Claude Code / Codex / opencode / …）读写**同一个记忆库**。
+DSH 自己照旧走插件（注入 AGENTS.md、设置页），两边共享 `~/.dsh/memory` 与同一套索引维护、
+写前查重闸和自动 git 提交。
+
+### 15.1 接入配置
+
+每个 Agent 的 MCP 配置里加一条 stdio server，**`--agent` 写这个 Agent 自己的分区 id**：
+
+```jsonc
+// Claude Code（~/.claude.json 或 claude mcp add）/ 通用 JSON 形态
+{
+  "mcpServers": {
+    "memory": {
+      "command": "node",
+      "args": ["C:\\Users\\17040\\.dsh\\plugins\\memory\\mcp.js", "--agent", "claude-code"]
+    }
+  }
+}
+```
+
+```toml
+# Codex（~/.codex/config.toml）
+[mcp_servers.memory]
+command = "node"
+args = ["C:\\Users\\17040\\.dsh\\plugins\\memory\\mcp.js", "--agent", "codex"]
+```
+
+可选参数：`--home <dir>` 换记忆库根（默认 `~/.dsh/memory`）；`--cwd <dir>` 指定项目作用域的归档目录
+（默认进程 cwd——多数 Agent 用项目目录拉起 MCP server，正好对上）。**不带 `--agent` 也能用**：
+只是 `scope: "agent"` 会报可读错误，全局 / 项目板块照常。
+
+### 15.2 MCP 侧的工具面
+
+六个工具：`memory_write` / `memory_search` / `memory_read` / `memory_edit` / `memory_forget`
+（与 DSH 插件同名同语义）+ **`memory_index`**——会话开始先调它，返回使用规则 + 全局索引 +
+本 Agent 分区索引 + 当前项目索引，相当于 DSH 里自动注入 AGENTS.md 的那份内容
+（`initialize` 的 `instructions` 字段也写了同样指引，客户端支持的话连这次调用都省掉）。
+
+与插件侧的差异只有两处：项目作用域按 MCP server 的启动目录（或 `--cwd`）归档，而不是会话 cwd；
+没有 AGENTS.md 注入与工作区指令文件同步（那是 DSH 宿主机制）。
+
+### 15.3 分区纪律
+
+- 新 Agent 第一次接入时**不需要手工建分区**：第一次 `memory_write(scope: "agent")` 会自动创建
+  `agents/<id>/` 与它的 `MEMORY.md`。
+- 分区 id 只允许小写字母/数字/连字符（`AGENT_KEY_RE`），路径穿越直接拒绝启动。
+- 别的 Agent 的分区互相不可见（各读各的 `agents/<id>/`），全局板块才是跨 Agent 的公共区域。
+- 一次性迁移脚本 `migrate-agent-scope.cjs`（`--dry-run` 先看清单）把 28 条 DSH 专属记忆从全局
+  搬进了 `agents/dsh/`，并顺手修了 15 条 brief 欠账；以后要再搬家可以照它改清单。

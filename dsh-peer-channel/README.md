@@ -2,10 +2,13 @@
 
 两个 DSH 各装一份，通过现有中继服务器互发消息。**复用手机通道的整条加密/队列实现**，只多一层 `dsh` 角色和独立配对。
 
-设计文档：[`docs/02-方案与设计/DSH对等通道-方案B.md`](../../docs/02-方案与设计/DSH对等通道-方案B.md)
-服务端契约：[`server/internal/pair/pair.go`](../../server/internal/pair/pair.go)（`/v1/dsh/pair/start|claim|status`，commit `1e242cd`）
+设计文档：`D:\桌面\编程作品\study-kit\docs\02-方案与设计\DSH对等通道-方案B.md`  
+服务端契约：`D:\桌面\编程作品\study-kit\server\internal\pair\pair.go`
+（`/v1/dsh/pair/start|claim|status`，commit `1e242cd`）
 
-> 本包可装到任意 DSH profile；安装与配对步骤见同目录的 `使用说明.md`。
+> 本包可装到任意 DSH profile。
+> 对端安装与配对步骤见发布目录里的 `使用说明.md`
+> （`D:\桌面\编程作品\study-kit\dist\dsh-peer-channel-0.1.2\使用说明.md`）。
 > 装上之后会多 5 个工具、多一条 WSS 长连接（有身份+配对才会连）。
 
 ## 工具（5 个）
@@ -19,6 +22,21 @@
 | `dsh_peer_status` | 配对 / 连接 / outbox 状态 | 有进行中的配对码时**顺手向服务器查一次**，对方认领后自动落盘对端公钥 |
 
 发起方的配对收尾就靠 `dsh_peer_status`（没有单独 poll 工具，工具面保持 5 个）。
+
+## 源码 / 发布产物 / 运行时数据（三个位置，别混）
+
+| 东西 | 位置 | 说明 |
+|---|---|---|
+| 已安装插件 | `C:\Users\17040\.dsh\plugins\dsh-peer-channel\` | DSH 实际加载的副本；改代码要改这里或重新安装 |
+| 发布产物 | `D:\桌面\编程作品\study-kit\dist\dsh-peer-channel-0.1.2\`（及同名 `.zip`） | 打包给别人用的静态文件；**不是运行数据** |
+| 运行时数据 | `D:\dsh-study\peer-channel\` | `identity.json` / `peer.json` / `peer.sqlite3`；**不进 git、不传服务器** |
+| 运行日志 | `D:\dsh-study\logs\peer-channel.log` | `cordis.patch.yml` 的 `logFile` 配置 |
+
+为什么数据在 `D:\dsh-study`：这是小星/DSH 的**持久化状态目录**，和
+`phone\`、`supervision\`、`logs\` 放在一起；它不是 study-kit 仓库的一部分。
+`D:\dsh-study\peer-channel` 可以在 `cordis.patch.yml` 里通过 `dataDir` 改到别处，
+但改完要重启 DSH 才会生效，且**不要**把旧目录直接删掉（里面有私钥和 outbox）。
+`dist/` 只是构建输出，不要拿它当数据目录。
 
 ## 数据落在哪
 

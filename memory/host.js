@@ -58,15 +58,16 @@ try {
   reportLoadError(err)
   throw err
 }
-const { createStore, ENTRY_TYPES, DEFAULT_SECTION, PROJECT_KEY_RE } = storeLib
+const { createStore, ENTRY_TYPES, DEFAULT_SECTION, PROJECT_KEY_RE, AGENT_KEY_RE } = storeLib
 
-const SCOPES = ['global', 'project', 'auto']
+const SCOPES = ['global', 'project', 'agent', 'auto']
 
 const SCOPE_PARAM = {
   type: 'string',
   enum: SCOPES,
   description:
-    'global = 跨工作区通用的长期记忆；project = 只对当前工作区成立；auto = 先项目后全局（search/read/forget 默认）'
+    'global = 跨工作区、跨 Agent 通用的长期记忆；project = 只对当前工作区成立；' +
+    'agent = 只对 DSH 这个 Agent 成立（落 agents/<id>/ 专属分区）；auto = 先项目、再 Agent 专属、后全局（search/read/forget 默认）'
 }
 
 function textResult(text) {
@@ -108,12 +109,30 @@ function sessionIdOf(exec) {
 function resolveScope(store, wanted, name, cwd) {
   if (wanted && wanted !== 'auto') return wanted
   if (wanted === 'global') return 'global'
-  // auto：先项目，再全局
+  // auto：先项目，再 Agent 专属分区，最后全局
   try {
     const hit = store.read('project', name, cwd)
     if (hit.found) return 'project'
   } catch (_) { /* 无 cwd 时项目作用域不可用 */ }
+  if (store.agentId) {
+    try {
+      const hit = store.read('agent', name, store.agentId)
+      if (hit.found) return 'agent'
+    } catch (_) { /* 分区不可用就当没有 */ }
+  }
   return 'global'
+}
+
+/** 各作用域的寻址键：project 用会话 cwd，agent 用配置的分区 id，global 不用。 */
+function scopeKeyOf(store, scope, cwd) {
+  return scope === 'agent' ? store.agentId : cwd
+}
+
+/** 回执里给模型看的作用域中文名。 */
+function scopeLabel(scope, key) {
+  if (scope === 'global') return '全局记忆'
+  if (scope === 'agent') return `Agent 专属记忆（${key}）`
+  return `工作区记忆（${key}）`
 }
 
 /** 单行化：编辑回执里的字段值不能带换行（否则会把 diff 排版搞乱）。 */
@@ -177,7 +196,10 @@ function applyInner(ctx, config) {
     autoCommit: cfg.autoCommit,
     injectProjectBlock: cfg.injectProjectBlock,
     projectBlockFile: cfg.projectBlockFile,
-    maxProjectBlockBytes: cfg.maxProjectBlockBytes
+    maxProjectBlockBytes: cfg.maxProjectBlockBytes,
+    // DSH 自己的 Agent 专属分区：默认 dsh；显式配 false/空串可关掉 agent 作用域
+    agentId: cfg.agentId === undefined ? 'dsh' : cfg.agentId || null,
+    agentBlockBytes: cfg.agentBlockBytes
   })
   const autoSync = cfg.autoAgentsSync !== false
 
@@ -203,14 +225,16 @@ function applyInner(ctx, config) {
       '**有就更新它**——用同一个 name 带 `overwrite: true` 重写，不要为同一事实换 slug 新建近似条目；' +
       '重复条目会撑大索引与注入块、让检索命中被分散。确认是新事实才新建；新建时若撞上相近条目的标题/摘要会被拦下' +
       '（确实不同才带 `allowSimilar: true`）。' +
-      'scope=global 用于「换任何工作区都成立」的事实（机器环境、网络代理、工具链路径、用户偏好、踩过的坑）；' +
-      'scope=project 用于只对当前工作区成立的决策与坑。name 是稳定的英文/拼音小写 slug，可用 "/" 分子目录（如 preferences/git-local-commit-only）。',
+      'scope=global 用于「换任何工作区、换任何 Agent 都成立」的事实（机器环境、网络代理、工具链路径、用户偏好、踩过的坑）；' +
+      'scope=project 用于只对当前工作区成立的决策与坑；' +
+      'scope=agent 用于只对 DSH 这个 Agent 成立的架构/配置/运维记忆（落 agents/<id>/ 专属分区，别的 Agent 看不到）。' +
+      'name 是稳定的英文/拼音小写 slug，可用 "/" 分子目录（如 preferences/git-local-commit-only）。',
     parameters: {
       type: 'object',
       additionalProperties: false,
       required: ['scope', 'name', 'description', 'body'],
       properties: {
-        scope: { type: 'string', enum: ['global', 'project'], description: 'global | project' },
+        scope: { type: 'string', enum: ['global', 'project', 'agent'], description: 'global | project | agent' },
         name: {
           type: 'string',
           description: '稳定 slug，kebab-case；可含 "/" 分目录，如 tools/dsh-desktop-app'
@@ -251,7 +275,11 @@ function applyInner(ctx, config) {
     execute(args, exec) {
       const cwd = cwdOf(exec)
       return attempt('memory_write', () => {
-        const res = store.write(args.scope === 'project' ? 'project' : 'global', {
+        const scope = args.scope === 'project' ? 'project' : args.scope === 'agent' ? 'agent' : 'global'
+        if (scope === 'agent' && !store.agentId) {
+          return { text: 'memory_write 未写入：本实例没有配置 Agent 专属分区（agentId），请改用 global 或 project。' }
+        }
+        const res = store.write(scope, {
           name: args.name,
           title: args.title,
           description: args.description,
@@ -262,10 +290,10 @@ function applyInner(ctx, config) {
           overwrite: args.overwrite === true,
           allowSimilar: args.allowSimilar === true,
           sessionId: sessionIdOf(exec)
-        }, cwd)
+        }, scopeKeyOf(store, scope, cwd))
         if (!res.ok) return { text: `memory_write 未写入：${res.message}` }
         sync(cwd)
-        const where = res.scope === 'global' ? '全局记忆' : `工作区记忆（${res.key}）`
+        const where = scopeLabel(res.scope, res.key)
         return {
           text: [
             `${res.updated ? '已更新' : '已写入'}${where}：\`${res.target}\``,
@@ -299,7 +327,9 @@ function applyInner(ctx, config) {
     execute(args, exec) {
       const cwd = cwdOf(exec)
       const wanted = args.scope || 'auto'
-      const scopes = wanted === 'auto' ? ['project', 'global'] : [wanted]
+      const scopes = wanted === 'auto'
+        ? ['project', 'agent', 'global'].filter((s) => s !== 'agent' || store.agentId)
+        : [wanted]
       const limit = Math.min(Math.max(1, Number(args.limit) || 5), 12)
       const chunks = []
       const searched = []
@@ -309,15 +339,15 @@ function applyInner(ctx, config) {
       for (const scope of scopes) {
         let res
         try {
-          res = store.search(scope, args.query, cwd, limit)
+          res = store.search(scope, args.query, scopeKeyOf(store, scope, cwd), limit)
         } catch (err) {
-          if (scope === 'project' && wanted === 'auto') continue
+          if ((scope === 'project' || scope === 'agent') && wanted === 'auto') continue
           return { text: `memory_search 失败：${String((err && err.message) || err)}` }
         }
-        searched.push(scope === 'global' ? '全局记忆' : '当前工作区记忆')
+        searched.push(scope === 'global' ? '全局记忆' : scope === 'agent' ? 'Agent 专属记忆' : '当前工作区记忆')
         total += res.total
         if (res.results.length === 0) continue
-        const label = scope === 'global' ? '全局记忆' : '工作区记忆'
+        const label = scope === 'global' ? '全局记忆' : scope === 'agent' ? `Agent 专属记忆（${store.agentId}）` : '工作区记忆'
         const lines = [`## ${label}（命中 ${res.total} 条，显示 ${res.results.length} 条）`]
         res.results.forEach((hit, index) => {
           const head = `### ${hit.title}\n\`${hit.target}\`${hit.summary ? ` — ${hit.summary}` : ''}`
@@ -399,9 +429,9 @@ function applyInner(ctx, config) {
           title: args.title,
           section: args.section,
           preview: args.preview === true
-        }, cwd)
+        }, scopeKeyOf(store, scope, cwd))
         if (!res.ok) return { text: `memory_edit 未生效：${res.message}` }
-        const where = res.scope === 'global' ? '全局记忆' : `工作区记忆（${res.key}）`
+        const where = scopeLabel(res.scope, res.key)
         const head = res.preview
           ? `预览（未落盘）${where}：\`${res.target}\` —— 将改动：${res.changes.join('、')}`
           : `已编辑${where}：\`${res.target}\`（${res.changes.join('、')}）`
@@ -444,10 +474,10 @@ function applyInner(ctx, config) {
       const wanted = args.scope || 'auto'
       return attempt('memory_read', () => {
         const scope = resolveScope(store, wanted, args.name, cwd)
-        const res = store.read(scope, args.name, cwd)
+        const res = store.read(scope, args.name, scopeKeyOf(store, scope, cwd))
         if (!res.found) {
           return {
-            text: `没找到记忆条目 \`${args.name}\`（${scope === 'global' ? '全局' : '工作区'}）。可以用 memory_search 按关键词找，或 memory_search 不带 query 列索引。`
+            text: `没找到记忆条目 \`${args.name}\`（${scope === 'global' ? '全局' : scope === 'agent' ? 'Agent 专属' : '工作区'}）。可以用 memory_search 按关键词找，或 memory_search 不带 query 列索引。`
           }
         }
         return {
@@ -475,14 +505,14 @@ function applyInner(ctx, config) {
       const wanted = args.scope || 'auto'
       return attempt('memory_forget', () => {
         const scope = resolveScope(store, wanted, args.name, cwd)
-        const res = store.forget(scope, args.name, cwd)
+        const res = store.forget(scope, args.name, scopeKeyOf(store, scope, cwd))
         if (!res.removed && !res.deindexed) {
           return { text: `没有找到要删除的记忆条目 \`${args.name}\`。` }
         }
         sync(cwd)
         const pruned = (res.pruned || []).length ? `，并剪掉了变空的分组「${res.pruned.join('、')}」` : ''
         return {
-          text: `已删除${scope === 'global' ? '全局' : '工作区'}记忆 \`${res.target}\`${res.deindexed ? '（并已从索引移除）' : ''}${pruned}。` +
+          text: `已删除${scope === 'global' ? '全局' : scope === 'agent' ? 'Agent 专属' : '工作区'}记忆 \`${res.target}\`${res.deindexed ? '（并已从索引移除）' : ''}${pruned}。` +
           (res.commit && res.commit.committed ? '\n记忆库已本地提交（未推送）。' : '')
         }
       })
@@ -506,9 +536,10 @@ function applyInner(ctx, config) {
 
   clearLoadError()
   ctx.logger.info(
-    'dsh-memory: 记忆库 %s，全局指令 %s，工具 memory_write/memory_search/memory_read/memory_forget 已注册',
+    'dsh-memory: 记忆库 %s，全局指令 %s，Agent 分区 %s，工具 memory_write/memory_search/memory_read/memory_edit/memory_forget 已注册',
     store.home,
-    store.agentsPath
+    store.agentsPath,
+    store.agentId || '（未配置）'
   )
 }
 
@@ -566,12 +597,15 @@ function applyHttp(ctx, store, cfg) {
       sendJson(res, 400, { ok: false, error: String((err && err.message) || err) })
     }
   }
-  /** 作用域寻址：scope=project 时必须带 key（设置页从 /projects 拿）。 */
+  /** 作用域寻址：scope=project/agent 时必须带 key（项目键或 Agent 分区 id）。 */
   const target = (query) => {
-    const scope = query.get('scope') === 'project' ? 'project' : 'global'
+    const raw = query.get('scope')
+    const scope = raw === 'project' ? 'project' : raw === 'agent' ? 'agent' : 'global'
     const key = query.get('key') || null
     if (scope === 'project' && !key) throw new Error('scope=project 需要 key 参数')
-    if (key !== null && !PROJECT_KEY_RE.test(key)) throw new Error('key 参数不是合法的项目键')
+    if (scope === 'agent' && !key) throw new Error('scope=agent 需要 key 参数（Agent 分区 id）')
+    if (scope === 'project' && key !== null && !PROJECT_KEY_RE.test(key)) throw new Error('key 参数不是合法的项目键')
+    if (scope === 'agent' && key !== null && !AGENT_KEY_RE.test(key)) throw new Error('key 参数不是合法的 Agent 分区 id')
     return { scope, key }
   }
 
@@ -628,6 +662,8 @@ function applyHttp(ctx, store, cfg) {
 
   route('/memory-api/projects', guard(async () => ({ projects: store.listProjects() })))
 
+  route('/memory-api/agents', guard(async () => ({ agents: store.listAgents() })))
+
   route('/memory-api/list', guard(async (req) => {
     const url = new URL(req.url, 'http://localhost')
     const { scope, key } = target(url.searchParams)
@@ -659,18 +695,26 @@ function applyHttp(ctx, store, cfg) {
     }
   }))
 
-  /** 写入类路由的项目键校验：键必须合法（cwd 只由工具侧按会话 cwd 传入，不走 HTTP）。 */
-  const projectKeyOf = (body) => {
+  /** 写入类路由的作用域键校验（cwd 只由工具侧按会话 cwd 传入，不走 HTTP）。 */
+  const scopeKeyOfBody = (body, scope) => {
     const key = body.key
-    if (!key) throw new Error('scope=project 需要 key')
-    if (!PROJECT_KEY_RE.test(String(key))) throw new Error('key 参数不是合法的项目键')
-    return String(key)
+    if (scope === 'project') {
+      if (!key) throw new Error('scope=project 需要 key')
+      if (!PROJECT_KEY_RE.test(String(key))) throw new Error('key 参数不是合法的项目键')
+      return String(key)
+    }
+    if (scope === 'agent') {
+      if (!key) throw new Error('scope=agent 需要 key（Agent 分区 id）')
+      if (!AGENT_KEY_RE.test(String(key))) throw new Error('key 参数不是合法的 Agent 分区 id')
+      return String(key)
+    }
+    return null
   }
 
   route('/memory-api/save', guard(async (req) => {
     const body = await readJsonBody(req)
-    const scope = body.scope === 'project' ? 'project' : 'global'
-    const key = scope === 'project' ? projectKeyOf(body) : null
+    const scope = body.scope === 'project' ? 'project' : body.scope === 'agent' ? 'agent' : 'global'
+    const key = scopeKeyOfBody(body, scope)
     const res = store.write(scope, {
       name: body.name,
       title: body.title,
@@ -688,8 +732,8 @@ function applyHttp(ctx, store, cfg) {
 
   route('/memory-api/delete', guard(async (req) => {
     const body = await readJsonBody(req)
-    const scope = body.scope === 'project' ? 'project' : 'global'
-    const key = scope === 'project' ? projectKeyOf(body) : null
+    const scope = body.scope === 'project' ? 'project' : body.scope === 'agent' ? 'agent' : 'global'
+    const key = scopeKeyOfBody(body, scope)
     if (!body.name) throw new Error('缺少 name')
     const res = store.forget(scope, body.name, key)
     if (!res.removed && !res.deindexed) throw new Error(`没有找到条目 ${body.name}`)

@@ -77,6 +77,7 @@ function analyze(options) {
     const rel = path.relative(home, p).split(path.sep).join('/')
     if (rel === store.INDEX_FILE) continue
     if (/^projects\/[^/]+\/MEMORY\.md$/.test(rel)) continue
+    if (/^agents\/[^/]+\/MEMORY\.md$/.test(rel)) continue
     files.push(p)
   }
   const entries = files.map((p) => readEntry(p, home))
@@ -162,6 +163,8 @@ function analyze(options) {
   })()
   for (const e of entries) {
     const isProject = e.rel.startsWith(store.PROJECTS_DIR + '/')
+    // Agent 专属分区条目只对某个 Agent 成立，「有没有路径」的边界启发式不适用，整个跳过
+    if (e.rel.startsWith(store.AGENTS_DIR + '/')) continue
     const key = isProject ? e.rel.split('/')[1] : null
     const wsName = key ? key.replace(/-[0-9a-f]{16}$/, '') : null
     const paths = Array.from(new Set(e.body.match(/[A-Za-z]:[\\/][^\s`"'）)，,；;]+/g) || []))
@@ -204,7 +207,15 @@ function analyze(options) {
 
   const byType = {}
   for (const e of entries) byType[e.meta.type || '(缺)'] = (byType[e.meta.type || '(缺)'] || 0) + 1
-  const globalCount = entries.filter((e) => !e.rel.startsWith(store.PROJECTS_DIR + '/')).length
+  const projectCount = entries.filter((e) => e.rel.startsWith(store.PROJECTS_DIR + '/')).length
+  const agentCount = entries.filter((e) => e.rel.startsWith(store.AGENTS_DIR + '/')).length
+  const globalCount = entries.length - projectCount - agentCount
+  const agentDirs = (() => {
+    try {
+      return fs.readdirSync(path.join(home, store.AGENTS_DIR), { withFileTypes: true })
+        .filter((d) => d.isDirectory()).map((d) => d.name)
+    } catch (_) { return [] }
+  })()
 
   return {
     checkedAt: now.toISOString(),
@@ -212,8 +223,10 @@ function analyze(options) {
     counts: {
       total: entries.length,
       global: globalCount,
-      project: entries.length - globalCount,
+      project: projectCount,
+      agent: agentCount,
       projects: projectDirs.length,
+      agents: agentDirs.length,
       byType,
       bySection: sectionCounts
     },

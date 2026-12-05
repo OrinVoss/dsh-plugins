@@ -49,7 +49,7 @@ if (flags.has('--json')) {
 } else {
   const pct = report.budget.pct
   console.log(`\n记忆库体检：${home}`)
-  console.log(`  条目      ${report.counts.total}（全局 ${report.counts.global} / 工作区 ${report.counts.project}，${report.counts.projects} 个工作区）`)
+  console.log(`  条目      ${report.counts.total}（全局 ${report.counts.global} / 工作区 ${report.counts.project} / Agent 专属 ${report.counts.agent || 0}，${report.counts.projects} 个工作区、${report.counts.agents || 0} 个 Agent 分区）`)
   console.log(`  注入区块  ${report.budget.blockBytes} / ${report.budget.maxBlockBytes} 字节${pct === null ? '' : `（${pct}%）`}${report.budget.truncated ? '  ⚠ 已被截断' : ''}`)
   console.log(`  分组      ${report.counts.bySection.map((s) => `${s.title}(${s.count})`).join('  ')}`)
   console.log(`  类型      ${Object.entries(report.counts.byType).map(([k, n]) => `${k}(${n})`).join('  ')}`)

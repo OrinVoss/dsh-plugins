@@ -433,6 +433,80 @@ check('无 cwd 时项目作用域明确报错', () => {
   assert.throws(() => store.write('project', { name: 'a', description: 'd', body: 'b' }, null), /工作目录/)
 })
 
+// ---------------------------------------------------------------- Agent 专属分区
+
+check('agentKey 校验：合法 id 通过，路径穿越与非法字符被拒', () => {
+  assert.equal(storeLib.agentKey('dsh'), 'dsh')
+  assert.equal(storeLib.agentKey('claude-code'), 'claude-code')
+  assert.equal(storeLib.agentKey(' DSH '), 'dsh', '大小写与空白应归一化')
+  assert.equal(storeLib.agentKey(''), null)
+  assert.throws(() => storeLib.agentKey('../etc'), /非法的 Agent 分区 id/)
+  assert.throws(() => storeLib.agentKey('a/b'), /非法的 Agent 分区 id/)
+  assert.throws(() => storeLib.agentKey('a b'), /非法的 Agent 分区 id/)
+})
+
+check('agent 作用域落到 agents/<id>/ 且索引文件是 MEMORY.md', () => {
+  const res = store.write('agent', {
+    name: 'plugins/hmr-caveats',
+    title: 'HMR 只跟踪入口',
+    description: 'DSH 插件 HMR 只跟踪 host.js，改 lib 要碰入口',
+    type: 'reference',
+    body: '改完 lib/store.js 要碰一下 host.js 才会重挂载。'
+  }, 'dsh')
+  assert.equal(res.ok, true)
+  assert.equal(res.scope, 'agent')
+  assert.equal(res.key, 'dsh')
+  assert.equal(res.target, 'plugins/hmr-caveats.md')
+  assert.ok(fs.existsSync(path.join(home, 'agents', 'dsh', 'MEMORY.md')))
+  assert.ok(fs.existsSync(path.join(home, 'agents', 'dsh', 'plugins', 'hmr-caveats.md')))
+})
+
+check('无分区 id 时 agent 作用域明确报错', () => {
+  assert.throws(() => store.write('agent', { name: 'a', description: 'd', body: 'b' }, null), /Agent 分区 id/)
+})
+
+check('agent 条目不进全局索引，全局检索与文件遍历也不串分区', () => {
+  const g = store.listIndex('global')
+  assert.ok(!g.entries.some((e) => e.target === 'plugins/hmr-caveats.md'))
+  const files = store.allEntryFiles('global', cwd).map((f) => path.relative(home, f).replace(/\\/g, '/'))
+  assert.ok(!files.some((f) => f.startsWith('agents/')), `全局条目遍历混进了 agents/：${files.join(', ')}`)
+  const hit = store.search('global', 'HMR 只跟踪入口', cwd, 5)
+  assert.ok(!hit.results.some((r) => r.target === 'plugins/hmr-caveats.md'), '全局检索命中了 agent 分区条目')
+})
+
+check('agent 分区检索独立命中', () => {
+  const res = store.search('agent', 'HMR', 'dsh', 5)
+  assert.ok(res.results.some((r) => r.target === 'plugins/hmr-caveats.md'), JSON.stringify(res.results.map((r) => r.target)))
+})
+
+check('listAgents 列出分区，status 带上分区计数', () => {
+  const agents = store.listAgents()
+  const dsh = agents.find((a) => a.key === 'dsh')
+  assert.ok(dsh, JSON.stringify(agents))
+  assert.equal(dsh.entries, 1)
+  const s = store.status(cwd)
+  assert.ok(s.agents.some((a) => a.key === 'dsh' && a.count === 1))
+})
+
+check('带 agentId 的 store：注入块多出「Agent 专属记忆」节且含分区条目', () => {
+  const storeDsh = storeLib.createStore({ home, agentsPath: agents, maxBlockBytes: 20000, agentId: 'dsh' })
+  const block = storeDsh.buildBlock(cwd)
+  assert.ok(block.includes('### Agent 专属记忆（dsh）'), '注入块缺少 Agent 专属节')
+  assert.ok(block.includes('plugins/hmr-caveats.md'), '注入块缺少分区条目')
+  assert.ok(block.indexOf('### 全局记忆索引') < block.indexOf('### Agent 专属记忆'), '全局节应在分区节之前')
+  // 不带 agentId 的 store 不出这一节
+  assert.ok(!store.buildBlock(cwd).includes('Agent 专属记忆'))
+})
+
+check('agent 分区的编辑与删除走同一套索引维护', () => {
+  const edit = store.edit('agent', { name: 'plugins/hmr-caveats', append: '补充：client.js 改完要重启桌面端。' }, 'dsh')
+  assert.equal(edit.ok, true)
+  const forget = store.forget('agent', 'plugins/hmr-caveats', 'dsh')
+  assert.equal(forget.removed, true)
+  const idx = store.listIndex('agent', 'dsh')
+  assert.ok(!idx.entries.some((e) => e.target === 'plugins/hmr-caveats.md'))
+})
+
 // ---------------------------------------------------------------- 读取与检索
 
 check('memory_read 按名字精确读取', () => {

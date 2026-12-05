@@ -10,7 +10,9 @@
     - id: memory
       name: dsh-memory
       config:
-        maxBlockBytes: 32768
+        # 2026-12-06：三板块后区块 29.8KB（91% 超 lint 线），32768 → 36864。
+        # 零信息损失，代价是每会话多约 1K token；想省 token 就精简标题而不是压摘要。
+        maxBlockBytes: 36864
         # 注入块里每条只渲染 brief（≤12 字压缩摘要）：区块 29KB→18KB，离预算上限的余量从 10% 变成 45%。
         # 关掉（false）退回完整 description 摘要 —— 一行回滚开关。见 README §12.2
         briefInIndex: true
@@ -27,3 +29,8 @@
         autoAgentsSync: true
         settingsPage: true
         syncOnStartup: true
+        # DSH 这个 Agent 的专属记忆分区（agents/<id>/）：只对 DSH 成立的架构/配置/运维记忆
+        # 落这里，别的 Agent 走 MCP 时看不到。改成 false 可关掉 agent 作用域。
+        agentId: dsh
+        # 注入块里「Agent 专属记忆」一节的预算上限（与总预算 30% 取小）
+        agentBlockBytes: 8192

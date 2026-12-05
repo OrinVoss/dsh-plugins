@@ -56,6 +56,15 @@ function collect(home) {
       readIndex(path.join(dir, 'MEMORY.md'), dir)
     }
   } catch (_) { /* 没有项目库 */ }
+  // Agent 专属分区（0.5.0 起）：agents/<id>/MEMORY.md
+  const agentsDir = path.join(home, store.AGENTS_DIR)
+  try {
+    for (const d of fs.readdirSync(agentsDir, { withFileTypes: true })) {
+      if (!d.isDirectory()) continue
+      const dir = path.join(agentsDir, d.name)
+      readIndex(path.join(dir, store.AGENT_INDEX_FILE), dir)
+    }
+  } catch (_) { /* 没有 Agent 分区 */ }
   return out
 }
 

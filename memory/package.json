@@ -1,8 +1,8 @@
 {
   "name": "dsh-memory",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "长期记忆库：跨会话的 Markdown 记忆 + 四个 memory_* 工具，全局索引自动注入 AGENTS.md；设置 → 记忆 可浏览与编辑。",
+  "description": "长期记忆库：跨会话的 Markdown 记忆 + 五个 memory_* 工具，全局/项目/Agent 专属三板块；索引自动注入 AGENTS.md；mcp.js 把同一记忆库以 MCP stdio server 暴露给任意 Agent。",
   "icon": "./icon.svg",
   "main": "host.js",
   "type": "commonjs",
@@ -26,24 +26,28 @@
   "files": [
     "host.js",
     "client.js",
+    "mcp.js",
     "lib/store.js",
     "lib/health.js",
     "cordis.patch.yml",
     "lintmemory.cjs",
     "memcheck.cjs",
     "reindex.cjs",
+    "migrate-agent-scope.cjs",
     "icon.svg",
     "locale/*.json",
     "README.md"
   ],
   "scripts": {
-    "test": "node selfcheck.cjs && node plugintest.cjs && node clienttest.cjs && node lintmemory.cjs",
+    "test": "node selfcheck.cjs && node plugintest.cjs && node clienttest.cjs && node mcptest.cjs && node lintmemory.cjs",
     "selfcheck": "node selfcheck.cjs",
     "plugintest": "node plugintest.cjs",
     "clienttest": "node clienttest.cjs",
+    "mcptest": "node mcptest.cjs",
     "lintmemory": "node lintmemory.cjs",
     "memcheck": "node memcheck.cjs",
     "namemap": "node namemap.cjs",
-    "reindex": "node reindex.cjs"
+    "reindex": "node reindex.cjs",
+    "migrate-agent-scope": "node migrate-agent-scope.cjs"
   }
 }

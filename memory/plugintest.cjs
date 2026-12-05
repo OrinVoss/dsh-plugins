@@ -220,8 +220,8 @@ check('注册了 5 个工具且形状合法', () => {
 })
 
 check('参数里所有 enum 值都合法', () => {
-  assert.deepEqual(tool('memory_write').parameters.properties.scope.enum, ['global', 'project'])
-  assert.deepEqual(tool('memory_search').parameters.properties.scope.enum, ['global', 'project', 'auto'])
+  assert.deepEqual(tool('memory_write').parameters.properties.scope.enum, ['global', 'project', 'agent'])
+  assert.deepEqual(tool('memory_search').parameters.properties.scope.enum, ['global', 'project', 'agent', 'auto'])
   assert.ok(tool('memory_write').parameters.properties.type.enum.includes('reference'))
 })
 
@@ -286,7 +286,7 @@ check('BUG-1 空命中文案跟随请求的 scope，不再写死「项目作用�
   assert.match(p.text, /已搜索：当前工作区记忆/)
 
   const a = run('memory_search', { query: '不存在的关键词xyzzy' })
-  assert.match(a.text, /当前工作区记忆 \+ 全局记忆/, 'auto 应列出实际搜索过的作用域')
+  assert.match(a.text, /当前工作区记忆 \+ Agent 专属记忆 \+ 全局记忆/, 'auto 应列出实际搜索过的作用域')
 })
 
 check('多词检索命中（BUG-2 的宿主侧表现）', () => {
@@ -357,6 +357,66 @@ check('search 的 auto 同时覆盖项目与全局', () => {
   const value = run('memory_search', { query: 'httpx' })
   assert.match(value.text, /工作区记忆/)
   assert.match(value.text, /decisions\/use-httpx\.md/)
+})
+
+// ------------------------------------------------- Agent 专属分区（scope=agent）
+
+check('memory_write scope=agent 落进 agents/dsh/ 专属分区', () => {
+  const value = run('memory_write', {
+    scope: 'agent',
+    name: 'plugins/hmr-entry-only',
+    title: 'HMR 只跟踪入口',
+    description: '改 lib/store.js 后要碰 host.js 才会重挂载',
+    body: '正文：HMR 只跟踪入口文件 host.js。'
+  })
+  assert.match(value.text, /已写入Agent 专属记忆（dsh）/)
+  assert.ok(fs.existsSync(path.join(home, 'agents', 'dsh', 'MEMORY.md')))
+  assert.ok(fs.existsSync(path.join(home, 'agents', 'dsh', 'plugins', 'hmr-entry-only.md')))
+  // 不进全局索引
+  const idx = fs.readFileSync(path.join(home, 'INDEX.md'), 'utf8')
+  assert.ok(!idx.includes('hmr-entry-only'), 'agent 条目不该进全局索引')
+})
+
+check('注入块出现「Agent 专属记忆（dsh）」节且含分区条目', () => {
+  const agents = fs.readFileSync(agentsPath, 'utf8')
+  assert.match(agents, /### Agent 专属记忆（dsh）/)
+  assert.match(agents, /plugins\/hmr-entry-only\.md/)
+})
+
+check('memory_search auto 覆盖 Agent 专属分区', () => {
+  const value = run('memory_search', { query: 'HMR' })
+  assert.match(value.text, /Agent 专属记忆（dsh）/)
+  assert.match(value.text, /plugins\/hmr-entry-only\.md/)
+})
+
+check('memory_read auto 能在 Agent 分区找到条目', () => {
+  const value = run('memory_read', { name: 'plugins/hmr-entry-only' })
+  assert.match(value.text, /作用域：agent/)
+  assert.match(value.text, /HMR 只跟踪入口文件/)
+})
+
+check('memory_edit / memory_forget 在 Agent 分区生效', () => {
+  const edited = run('memory_edit', { name: 'plugins/hmr-entry-only', append: '补充：client.js 要重启桌面端。' })
+  assert.match(edited.text, /已编辑Agent 专属记忆（dsh）/)
+  const forgotten = run('memory_forget', { name: 'plugins/hmr-entry-only' })
+  assert.match(forgotten.text, /已删除Agent 专属记忆/)
+  assert.ok(!fs.existsSync(path.join(home, 'agents', 'dsh', 'plugins', 'hmr-entry-only.md')))
+})
+
+check('agentId: false 时 scope=agent 给出可读错误', () => {
+  const offTools = []
+  const offCtx = {
+    logger: { info: () => {}, warn: () => {} },
+    effect(fn) { return fn() },
+    inject(_deps, cb) { return cb(offCtx) },
+    webServer: makeWebServer(new Map()),
+    tools: { register(def) { offTools.push(def); return () => {} } }
+  }
+  host.apply(offCtx, { home, agentsPath, agentId: false, settingsPage: false, syncOnStartup: false })
+  const offTool = offTools.find((t) => t.name === 'memory_write')
+  assert.ok(offTool, 'agentId: false 时工具仍应注册')
+  const value = offTool.execute({ scope: 'agent', name: 'x/y', description: 'd', body: 'b' }, exec)
+  assert.match(value.text, /没有配置 Agent 专属分区/)
 })
 
 check('无 cwd 时 project 写入返回可读错误而不是抛出', () => {
@@ -481,6 +541,7 @@ async function main() {
   await checkAsync('设置页接口全部注册在 /memory-api/*', async () => {
     const paths = [...httpRoutes.keys()].sort()
     assert.deepEqual(paths, [
+      '/memory-api/agents',
       '/memory-api/delete',
       '/memory-api/entry',
       '/memory-api/health',

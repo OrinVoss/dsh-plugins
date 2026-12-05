@@ -43,13 +43,18 @@ if (!fs.existsSync(home)) {
 console.log(`\n记忆库 lint：${home}\n`)
 
 const PROJECT_INDEX_RE = /^projects\/[^/]+\/MEMORY\.md$/
+const AGENT_INDEX_RE = /^agents\/[^/]+\/MEMORY\.md$/
 const PROJECT_TYPE_WHITELIST = [/^projects\//, /^study\//]
+
+/** 条目相对路径 → 所属板块：projects/ 下是项目，agents/ 下是 Agent 专属，其余是全局。 */
+const scopeOfRel = (r) =>
+  r.startsWith(store.PROJECTS_DIR + '/') ? 'project' : r.startsWith(store.AGENTS_DIR + '/') ? 'agent' : 'global'
 
 function walk(dir, out) {
   for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
     const p = path.join(dir, e.name)
     if (e.isDirectory()) walk(p, out)
-    else if (e.name.endsWith('.md') && e.name !== store.INDEX_FILE && !PROJECT_INDEX_RE.test(path.relative(home, p).split(path.sep).join('/'))) out.push(p)
+    else if (e.name.endsWith('.md') && e.name !== store.INDEX_FILE && !PROJECT_INDEX_RE.test(path.relative(home, p).split(path.sep).join('/')) && !AGENT_INDEX_RE.test(path.relative(home, p).split(path.sep).join('/'))) out.push(p)
   }
   return out
 }
@@ -57,7 +62,7 @@ function walk(dir, out) {
 const rel = (p) => path.relative(home, p).split(path.sep).join('/')
 const entries = walk(home, []).map((p) => ({ p, r: rel(p), ...store.parseEntry(fs.readFileSync(p, 'utf8')) }))
 const indexFiles = []
-for (const p of [path.join(home, store.INDEX_FILE), ...walkProjects(home)]) if (p) indexFiles.push(p)
+for (const p of [path.join(home, store.INDEX_FILE), ...walkProjects(home), ...walkAgents(home)]) if (p) indexFiles.push(p)
 
 function walkProjects(dir) {
   const out = []
@@ -71,14 +76,26 @@ function walkProjects(dir) {
   return out
 }
 
+function walkAgents(dir) {
+  const out = []
+  const agents = path.join(dir, store.AGENTS_DIR)
+  if (!fs.existsSync(agents)) return out
+  for (const e of fs.readdirSync(agents, { withFileTypes: true })) {
+    if (!e.isDirectory()) continue
+    const p = path.join(agents, e.name, store.AGENT_INDEX_FILE)
+    if (fs.existsSync(p)) out.push(p)
+  }
+  return out
+}
+
 const indexes = indexFiles.map((p) => {
   const r = rel(p)
-  const isProject = r.startsWith(store.PROJECTS_DIR + '/')
-  const base = isProject ? path.dirname(p) : home
+  const kind = scopeOfRel(r)
+  const base = kind === 'global' ? home : path.dirname(p)
   const parsed = store.parseIndex(fs.readFileSync(p, 'utf8'))
   const listed = []
   for (const s of parsed.sections) for (const e of s.entries) listed.push(e.target)
-  return { p, r, isProject, base, listed, sections: parsed.sections }
+  return { p, r, kind, base, listed, sections: parsed.sections }
 })
 
 console.log(`（${entries.length} 个条目 / ${indexes.length} 个索引文件）\n`)
@@ -91,20 +108,19 @@ check('每个条目都有 frontmatter，且 name/description 齐备', () => {
 check('frontmatter 的 name 末段与文件名一致', () => {
   const bad = []
   for (const e of entries) {
-    const isProject = e.r.startsWith(store.PROJECTS_DIR + '/')
-    const base = isProject ? e.r.split('/').slice(0, 2).join('/') : ''
-    const stem = (isProject ? e.r.slice(base.length + 1) : e.r).replace(/\.md$/, '')
+    const scoped = scopeOfRel(e.r) !== 'global'
+    const base = scoped ? e.r.split('/').slice(0, 2).join('/') : ''
+    const stem = (scoped ? e.r.slice(base.length + 1) : e.r).replace(/\.md$/, '')
     const last = stem.split('/').pop()
     if (![stem, last].includes(e.meta.name)) bad.push(`${e.r} → name=${e.meta.name}`)
   }
   if (bad.length) throw new Error(`name 与路径不符：\n  ${bad.join('\n  ')}`)
 })
 
-check('scope 显式且与位置一致（全局根=global，projects/=project）', () => {
+check('scope 显式且与位置一致（全局根=global，projects/=project，agents/=agent）', () => {
   const bad = []
   for (const e of entries) {
-    const isProject = e.r.startsWith(store.PROJECTS_DIR + '/')
-    const want = isProject ? 'project' : 'global'
+    const want = scopeOfRel(e.r)
     if (e.meta.scope !== want) bad.push(`${e.r} → scope=${e.meta.scope || '(缺)'}，应为 ${want}`)
   }
   if (bad.length) throw new Error(`scope 不符：\n  ${bad.join('\n  ')}`)
@@ -142,10 +158,10 @@ check('索引指向的文件都存在', () => {
 check('每个条目都被对应的索引登记（无孤儿）', () => {
   const bad = []
   for (const e of entries) {
-    const isProject = e.r.startsWith(store.PROJECTS_DIR + '/')
-    const wanted = isProject ? e.r.split('/').slice(0, 2).join('/') : null
+    const kind = scopeOfRel(e.r)
+    const wanted = kind !== 'global' ? e.r.split('/').slice(0, 2).join('/') : null
     const idx = indexes.find((i) =>
-      isProject ? i.isProject && rel(i.base) === wanted : !i.isProject
+      i.kind === kind && (kind === 'global' || rel(i.base) === wanted)
     )
     if (!idx) { bad.push(`${e.r} → 找不到对应索引`); continue }
     const target = path.relative(idx.base, e.p).split(path.sep).join('/')
@@ -189,11 +205,12 @@ check('brief 齐备且 ≤12 汉字 / ≤26 字符、不折行', () => {
   const folded = []
   let projectNoBrief = 0
   for (const e of entries) {
-    const isProject = e.r.startsWith('projects/')
+    // 项目条目可缺 brief（项目块小）；全局与 Agent 分区条目都会进注入块/memory_index，必须有
+    const briefOptional = scopeOfRel(e.r) === 'project'
     const lines = fs.readFileSync(e.p, 'utf8').split(/\r?\n/)
     const bi = lines.findIndex((l, i) => i > 0 && /^brief:/.test(l))
     if (bi === -1) {
-      if (isProject) projectNoBrief++
+      if (briefOptional) projectNoBrief++
       else missing.push(e.r)
       continue
     }

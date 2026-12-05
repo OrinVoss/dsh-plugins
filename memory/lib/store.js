@@ -10,6 +10,8 @@
 //   <home>/<section>/<name>.md      全局条目（name 可含子目录）
 //   <home>/projects/<key>/MEMORY.md 项目索引
 //   <home>/projects/<key>/<name>.md 项目条目
+//   <home>/agents/<id>/MEMORY.md    Agent 专属分区索引（每个 Agent 一个分区，如 dsh / claude-code）
+//   <home>/agents/<id>/<name>.md    Agent 专属条目（只对那个 Agent 成立的架构/配置/运维记忆）
 //
 // 条目格式：
 //   ---
@@ -43,8 +45,13 @@ const PROJECTS_DIR = 'projects'
 const PROJECT_BLOCK_BEGIN = '<!-- dsh-memory-project:begin -->'
 const PROJECT_BLOCK_END = '<!-- dsh-memory-project:end -->'
 const ENTRY_TYPES = ['reference', 'feedback', 'project', 'workflow', 'fact']
-const SCOPES = ['global', 'project']
+const SCOPES = ['global', 'project', 'agent']
 const DEFAULT_SECTION = '其他'
+// Agent 专属分区：每个 Agent（dsh / claude-code / codex …）一个目录，存放只对
+// 那个 Agent 成立的架构、配置与运维记忆。分区 id 是简单 slug（不是项目键）。
+const AGENTS_DIR = 'agents'
+const AGENT_INDEX_FILE = 'MEMORY.md'
+const AGENT_KEY_RE = /^[a-z0-9][a-z0-9-]{0,63}$/
 
 /** 解析 DSH home：显式 config > $DSH_HOME > ~/.dsh */
 function resolveDshHome(explicit) {
@@ -111,6 +118,19 @@ function keyFrom(cwdOrKey) {
 
 function sha1(text) {
   return crypto.createHash('sha1').update(String(text)).digest('hex')
+}
+
+/**
+ * 校验 Agent 分区 id（如 dsh / claude-code / codex）。
+ * 只接受小写 slug，拒绝路径分隔符与 ".."——它会被直接拼进 agents/<id>/ 路径。
+ */
+function agentKey(id) {
+  const raw = String(id == null ? '' : id).trim().toLowerCase()
+  if (!raw) return null
+  if (!AGENT_KEY_RE.test(raw)) {
+    throw new Error(`memory: 非法的 Agent 分区 id ${JSON.stringify(id)}（只允许小写字母/数字/连字符，如 dsh、claude-code）`)
+  }
+  return raw
 }
 
 function readText(file) {
@@ -569,6 +589,12 @@ function createStore(options) {
   const commitTimeoutMs = Number.isFinite(opts.commitTimeoutMs) && opts.commitTimeoutMs > 0
     ? Math.floor(opts.commitTimeoutMs)
     : 15000
+  // 本 Agent 的专属分区 id（如 dsh）。配了它，注入块会多出「Agent 专属记忆」一节，
+  // memory_write/search 才能用 scope: "agent"。不配则 agent 作用域不可用（MCP 未带 --agent 时）。
+  const agentId = opts.agentId ? agentKey(opts.agentId) : null
+  const agentBlockBytes = Number.isFinite(opts.agentBlockBytes) && opts.agentBlockBytes > 0
+    ? Math.floor(opts.agentBlockBytes)
+    : 8192
 
   /**
    * 把记忆库本身提交一次（**只本地 commit，绝不 push**）。
@@ -609,16 +635,55 @@ function createStore(options) {
     return { committed: true }
   }
 
-  /** 某个作用域对应的根目录与索引文件。cwd 也可以直接传项目键。 */
+  /** 某个作用域对应的根目录与索引文件。project 传 cwd/项目键，agent 传分区 id。 */
   function scopePaths(scope, cwdOrKey) {
     const s = SCOPES.includes(scope) ? scope : 'global'
     if (s === 'global') {
       return { scope: 'global', dir: home, indexFile: path.join(home, INDEX_FILE) }
     }
+    if (s === 'agent') {
+      const id = agentKey(cwdOrKey)
+      if (!id) throw new Error('memory: agent 作用域需要一个 Agent 分区 id（如 dsh、claude-code）')
+      const dir = path.join(home, AGENTS_DIR, id)
+      return { scope: 'agent', key: id, dir, indexFile: path.join(dir, AGENT_INDEX_FILE) }
+    }
     const key = keyFrom(cwdOrKey)
     if (!key) throw new Error('memory: project 作用域需要一个工作目录或项目键')
     const dir = path.join(home, PROJECTS_DIR, key)
     return { scope: 'project', key, dir, indexFile: path.join(dir, PROJECT_INDEX_FILE) }
+  }
+
+  /** 列出现有的 Agent 专属分区（设置页与 MCP 的 memory_agents 用）。 */
+  function listAgents() {
+    const root = path.join(home, AGENTS_DIR)
+    let names
+    try {
+      names = fs.readdirSync(root, { withFileTypes: true })
+    } catch (_) {
+      return []
+    }
+    const out = []
+    for (const item of names) {
+      if (!item.isDirectory()) continue
+      if (!AGENT_KEY_RE.test(item.name)) continue
+      const dir = path.join(root, item.name)
+      const indexFile = path.join(dir, AGENT_INDEX_FILE)
+      const text = readText(indexFile) || ''
+      const entries = indexEntries(text)
+      let updatedAt = null
+      try { updatedAt = fs.statSync(indexFile).mtime.toISOString() } catch (_) { /* 可能只有条目没有索引 */ }
+      out.push({
+        key: item.name,
+        dir,
+        indexFile,
+        exists: text.length > 0,
+        entries: entries.length,
+        bytes: Buffer.byteLength(text, 'utf8'),
+        updatedAt
+      })
+    }
+    out.sort((a, b) => a.key.localeCompare(b.key))
+    return out
   }
 
   /** 列出现有的项目记忆目录（设置页用）。 */
@@ -682,7 +747,8 @@ function createStore(options) {
       autoCommit,
       global: { count: global.entries.length, bytes: Buffer.byteLength(readText(indexPath) || '', 'utf8') },
       project: project ? { key: project.key, count: project.entries.length, exists: project.exists } : null,
-      projects: listProjects().length
+      projects: listProjects().length,
+      agents: listAgents().map((a) => ({ key: a.key, count: a.entries, exists: a.exists }))
     }
   }
 
@@ -1016,7 +1082,8 @@ function createStore(options) {
       for (const item of items) {
         const full = path.join(dir, item.name)
         if (item.isDirectory()) {
-          if (dir === home && item.name === PROJECTS_DIR) continue
+          // 全局作用域遍历条目时跳过 projects/ 与 agents/ —— 它们是另外两个作用域的根
+          if (dir === home && (item.name === PROJECTS_DIR || item.name === AGENTS_DIR)) continue
           walk(full)
         } else if (item.isFile() && item.name.endsWith('.md') && full !== sp.indexFile) {
           out.push(full)
@@ -1183,8 +1250,13 @@ function createStore(options) {
     lines.push('- 任务涉及本机环境 / 网络 / 工具链 / 用户偏好 / 交付物技巧时，先看下面的全局索引；')
     lines.push('  需要细节时用 `memory_search`（关键词检索，直接返回正文）或 `memory_read`（按名字精确读），')
     lines.push('  也可以直接 `read` 索引里给出的相对路径。**不要整库通读。**')
+    lines.push('- 记忆分三个板块：**全局**（换任何工作区、换任何 Agent 都成立）、**项目**（只对当前工作区成立）、')
+    lines.push('  **Agent 专属**（只对本 Agent 的架构/配置/运维成立，如 DSH 插件与 DSH 本身的记忆）。')
     lines.push('- 新学到「换项目也成立」的事实 → `memory_write` 且 `scope: "global"`；')
-    lines.push('  只对当前工作区成立的 → `scope: "project"`（按会话 cwd 自动归档，不必手填路径）。')
+    lines.push('  只对当前工作区成立的 → `scope: "project"`（按会话 cwd 自动归档，不必手填路径）；')
+    if (agentId) {
+      lines.push(`  只对 DSH 这个 Agent 成立的 → \`scope: "agent"\`（落进 \`agents/${agentId}/\` 分区）。`)
+    }
     lines.push('  写入前先 `memory_search` 查重（不带 query 只列索引，最适合先扫有没有同主题条目）；')
     lines.push('  **已有说的是同一件事的条目就更新它**（`memory_write` 带 `overwrite: true`、保留原 name），')
     lines.push('  不要为同一事实新建近似条目——重复条目会撑大索引与注入块、还会分散检索命中。')
@@ -1192,11 +1264,27 @@ function createStore(options) {
     lines.push('### 全局记忆索引')
     lines.push('')
     const headerBytes = Buffer.byteLength(lines.join('\n'), 'utf8')
-    const budget = Math.max(256, maxBlockBytes - headerBytes - 128)
+    // Agent 专属分区在注入块里占固定份额（默认 8KB 或总预算的 30%，取小者），
+    // 剩下的全部留给全局索引——全局条目多，是预算大头。
+    const agentReserve = agentId ? Math.min(agentBlockBytes, Math.floor(maxBlockBytes * 0.3)) : 0
+    const budget = Math.max(256, maxBlockBytes - headerBytes - agentReserve - 128)
     const body = renderBodyLines(g.entries, budget, '（空——还没有任何记忆条目）')
     lines.push(body.lines.join('\n'))
     if (body.truncated) {
       lines.push(`（索引超预算，此处省略 ${body.omitted} 条；完整内容见 \`${path.join(home, INDEX_FILE)}\`）`)
+    }
+    if (agentId) {
+      const a = listIndex('agent', agentId)
+      lines.push('')
+      lines.push(`### Agent 专属记忆（${agentId}）`)
+      lines.push('')
+      const agentHeaderBytes = Buffer.byteLength(lines.join('\n'), 'utf8')
+      const agentBudget = Math.max(256, maxBlockBytes - agentHeaderBytes - 128)
+      const agentBody = renderBodyLines(a.entries, agentBudget, '（空——这个分区还没有条目）')
+      lines.push(agentBody.lines.join('\n'))
+      if (agentBody.truncated) {
+        lines.push(`（分区索引超预算，此处省略 ${agentBody.omitted} 条；完整内容见 \`${a.indexFile}\`）`)
+      }
     }
     lines.push(BLOCK_END)
     return lines.join('\n')
@@ -1302,9 +1390,12 @@ function createStore(options) {
     injectProjectBlock,
     projectBlockFile,
     maxProjectBlockBytes,
+    agentId,
+    agentBlockBytes,
     scopePaths,
     listIndex,
     listProjects,
+    listAgents,
     status,
     read,
     write,
@@ -1321,9 +1412,13 @@ function createStore(options) {
 }
 
 function defaultIndexHeader(scope) {
-  return scope === 'global'
-    ? '# 全局记忆库（跨工作区通用）\n\n这里的条目**与具体项目无关**：换到任何工作区都应该成立。\n\n维护约定：新学到「与机器/网络/工具/用户偏好有关、换项目也成立」的事写到这里。\n'
-    : '# 工作区记忆索引\n\n这里只放**只对当前工作区成立**的事实、决策与坑。\n'
+  if (scope === 'global') {
+    return '# 全局记忆库（跨工作区通用）\n\n这里的条目**与具体项目无关**：换到任何工作区都应该成立。\n\n维护约定：新学到「与机器/网络/工具/用户偏好有关、换项目也成立」的事写到这里。\n'
+  }
+  if (scope === 'agent') {
+    return '# Agent 专属记忆索引\n\n这里只放**只对这个 Agent 成立**的架构、配置与运维记忆（别的 Agent 用不上）。\n'
+  }
+  return '# 工作区记忆索引\n\n这里只放**只对当前工作区成立**的事实、决策与坑。\n'
 }
 
 module.exports = {
@@ -1332,6 +1427,9 @@ module.exports = {
   INDEX_FILE,
   PROJECT_INDEX_FILE,
   PROJECTS_DIR,
+  AGENTS_DIR,
+  AGENT_INDEX_FILE,
+  AGENT_KEY_RE,
   PROJECT_BLOCK_BEGIN,
   PROJECT_BLOCK_END,
   PROJECT_KEY_RE,
@@ -1342,6 +1440,7 @@ module.exports = {
   slugify,
   projectKey,
   keyFrom,
+  agentKey,
   sha1,
   parseEntry,
   serializeEntry,
