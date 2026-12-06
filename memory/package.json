@@ -1,6 +1,6 @@
 {
   "name": "dsh-memory",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "private": true,
   "description": "长期记忆库：跨会话的 Markdown 记忆 + 五个 memory_* 工具，全局/项目/Agent 专属三板块；索引自动注入 AGENTS.md；mcp.js 把同一记忆库以 MCP stdio server 暴露给任意 Agent。",
   "icon": "./icon.svg",

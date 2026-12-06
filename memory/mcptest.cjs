@@ -215,6 +215,20 @@ async function main() {
     assert.ok(!fs.existsSync(path.join(home, 'tools', 'mcp-smoke-2.md')))
   })
 
+  await check('项目写入同步生成 AGENTS.local.md（DSH 靠它注入项目记忆）', async () => {
+    const wsFile = path.join(proj, 'AGENTS.local.md')
+    assert.ok(fs.existsSync(wsFile), '项目写入后应生成 AGENTS.local.md')
+    const text = fs.readFileSync(wsFile, 'utf8')
+    assert.match(text, /<!-- dsh-memory-project:begin -->/)
+    assert.match(text, /decisions\/proj-choice\.md/)
+  })
+
+  await check('删掉最后一条项目记忆后 AGENTS.local.md 被摘除', async () => {
+    const res = await srv.call('tools/call', { name: 'memory_forget', arguments: { name: 'decisions/proj-choice', scope: 'project' } })
+    assert.match(textOf(res), /已删除项目记忆/)
+    assert.ok(!fs.existsSync(path.join(proj, 'AGENTS.local.md')), '唯一项目条目删除后托管文件应被摘除')
+  })
+
   await srv.close()
 
   // 不带 --agent 的实例：agent 作用域要给可读错误，其余照常

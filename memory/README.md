@@ -690,7 +690,9 @@ args = ["C:\\Users\\17040\\.dsh\\plugins\\memory\\mcp.js", "--agent", "codex"]
 （`initialize` 的 `instructions` 字段也写了同样指引，客户端支持的话连这次调用都省掉）。
 
 与插件侧的差异只有两处：项目作用域按 MCP server 的启动目录（或 `--cwd`）归档，而不是会话 cwd；
-没有 AGENTS.md 注入与工作区指令文件同步（那是 DSH 宿主机制）。
+没有全局 AGENTS.md 注入（那是 DSH 宿主机制，由插件自己维护、每次启动自愈）。
+**项目写入会同步 `<项目>/AGENTS.local.md` 的托管区块**——DSH 打开同一个项目时靠它注入项目记忆，
+所以别的 Agent 写的项目记忆 DSH 也能看到（0.5.1 修复：之前 MCP 侧只落 `projects/<键>/` 不同步这个文件）。
 
 ### 15.3 分区纪律
 

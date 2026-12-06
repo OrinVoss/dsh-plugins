@@ -26,7 +26,7 @@ const storeLib = require('./lib/store')
 const { createStore, ENTRY_TYPES, DEFAULT_SECTION } = storeLib
 
 const SERVER_NAME = 'dsh-memory'
-const SERVER_VERSION = '0.5.0'
+const SERVER_VERSION = '0.5.1'
 const FALLBACK_PROTOCOL = '2024-11-05'
 
 // ---------------------------------------------------------------- 参数解析
@@ -94,6 +94,30 @@ function agentScopeError(toolName) {
     '请在该 Agent 的 MCP 配置里补上 --agent <id>（如 claude-code），或改用 scope: "global" / "project"。'
 }
 
+/**
+ * 把「工作区记忆区块」同步进项目目录的 AGENTS.local.md。
+ *
+ * 为什么必须做：DSH 是靠读 <项目>/AGENTS.local.md 的托管区块来注入项目记忆的。
+ * MCP 侧写了 project 条目却不同步这个文件，DSH 打开同一个项目时就看不到这些记忆
+ * （2026-12-06 用户实测踩到）。全局 AGENTS.md 不在此同步——那是 DSH 的视图，
+ * 由插件自己维护（插件每次启动 syncOnStartup 都会重渲染，自愈）。
+ *
+ * store.syncWorkspaceAgents 本身是幂等空操作（没有项目条目且没有托管区块时什么都不做），
+ * 失败只记 stderr，绝不影响工具回执。
+ */
+function syncProjectBlock() {
+  try {
+    const res = store.syncWorkspaceAgents(projectCwd)
+    if (res && res.changed) {
+      process.stderr.write(`[dsh-memory-mcp] 已同步工作区记忆区块 → ${res.path}\n`)
+      return res
+    }
+  } catch (err) {
+    process.stderr.write(`[dsh-memory-mcp] 同步 AGENTS.local.md 失败：${String((err && err.message) || err)}\n`)
+  }
+  return null
+}
+
 // ---------------------------------------------------------------- 工具实现
 //
 // 与 host.js 的工具一一对应，但描述里去掉了 DSH 特有概念（AGENTS.md 注入、
@@ -150,10 +174,12 @@ const TOOLS = [
         sessionId: `mcp-${agentId || 'anonymous'}`
       }, scopeKeyOf(scope))
       if (!res.ok) return { text: `memory_write 未写入：${res.message}` }
+      const ws = scope === 'project' ? syncProjectBlock() : null
       return {
         text: [
           `${res.updated ? '已更新' : '已写入'}${scopeLabel(res.scope, res.key)}：\`${res.target}\``,
           `索引：\`${res.indexFile}\`（分组「${res.section}」）`,
+          ws && ws.changed ? `工作区指令 \`${ws.path}\` 的记忆区块已同步，DSH 打开本项目会自动注入。` : '',
           res.commit && res.commit.committed ? '记忆库已本地提交（未推送）。'
             : res.commit && res.commit.reason === 'not-a-repo' ? '（记忆库不是 git 仓库，未提交）' : ''
         ].filter(Boolean).join('\n')
@@ -307,6 +333,7 @@ const TOOLS = [
         preview: a.preview === true
       }, scopeKeyOf(scope))
       if (!res.ok) return { text: `memory_edit 未生效：${res.message}` }
+      if (scope === 'project' && !res.preview) syncProjectBlock()
       const head = res.preview
         ? `预览（未落盘）${scopeLabel(res.scope, res.key)}：\`${res.target}\` —— 将改动：${res.changes.join('、')}`
         : `已编辑${scopeLabel(res.scope, res.key)}：\`${res.target}\`（${res.changes.join('、')}）`
@@ -341,6 +368,7 @@ const TOOLS = [
       if (!res.removed && !res.deindexed) {
         return { text: `没有找到要删除的记忆条目 \`${a.name}\`。` }
       }
+      if (scope === 'project') syncProjectBlock()
       const pruned = (res.pruned || []).length ? `，并剪掉了变空的分组「${res.pruned.join('、')}」` : ''
       return {
         text: `已删除${scope === 'global' ? '全局' : scope === 'agent' ? 'Agent 专属' : '项目'}记忆 \`${res.target}\`${res.deindexed ? '（并已从索引移除）' : ''}${pruned}。` +
@@ -489,6 +517,10 @@ process.stdin.on('data', (chunk) => {
   }
 })
 process.stdin.on('end', () => process.exit(0))
+
+// 启动时先同步一次工作区记忆区块：服务不在的期间库可能被别的入口写过，
+// 这里补齐 AGENTS.local.md（幂等，没有项目条目时是空操作）
+syncProjectBlock()
 
 // 启动日志走 stderr（stdout 是协议通道，一个字都不能多写）
 process.stderr.write(
