@@ -68,17 +68,31 @@ if (dryRun) {
   process.exit(0)
 }
 
-// 注入预算必须与插件运行时一致：本包 patch 里配的是 maxBlockBytes: 32768 / briefInIndex: true，
+// 注入预算必须与插件运行时一致：本包 patch 里配的是 maxBlockBytes: 36864 / briefInIndex: true，
 // 而 store 默认只有 20000 —— 不读配置就会用更小的预算重写 AGENTS.md，把区块末尾截断
 // （2026-10-15 实际踩到：区块被截到 19.8KB 并写下「索引超预算」提示）。
+// 同理必须读 agentId / agentBlockBytes：2026-12-09 漏读 agentId，同步出来的区块里
+// **整个 Agent 专属分区消失**（28 条），而且不报错。
 let maxBlockBytes
 let briefInIndex
+let groupHeadingsInIndex
+let dropRedundantBrief
+let agentBlockBytes
+let agentId
 try {
   const cfgText = fs.readFileSync(path.join(__dirname, 'cordis.patch.yml'), 'utf8')
   const mb = /maxBlockBytes:\s*(\d+)/.exec(cfgText)
   if (mb) maxBlockBytes = Number(mb[1])
   const bi = /briefInIndex:\s*(true|false)/.exec(cfgText)
   if (bi) briefInIndex = bi[1] === 'true'
+  const gh = /groupHeadingsInIndex:\s*(true|false)/.exec(cfgText)
+  if (gh) groupHeadingsInIndex = gh[1] === 'true'
+  const dr = /dropRedundantBrief:\s*(true|false)/.exec(cfgText)
+  if (dr) dropRedundantBrief = dr[1] === 'true'
+  const ab = /agentBlockBytes:\s*(\d+)/.exec(cfgText)
+  if (ab) agentBlockBytes = Number(ab[1])
+  const ai = /agentId:\s*([A-Za-z0-9_-]+)/.exec(cfgText)
+  if (ai && ai[1] !== 'false') agentId = ai[1]
 } catch {
   // 读不到就用 store 默认值，行为与修复前一致
 }
@@ -87,7 +101,11 @@ const memStore = store.createStore({
   home,
   agentsPath: path.join(path.dirname(home), 'AGENTS.md'),
   maxBlockBytes,
-  briefInIndex
+  briefInIndex,
+  groupHeadingsInIndex,
+  dropRedundantBrief,
+  agentBlockBytes,
+  agentId
 })
 const sync = memStore.syncAgents(null)
 console.log(`\n${changedFiles} 个索引文件被修复，共合并 ${mergedEntries} 处重复登记。`)

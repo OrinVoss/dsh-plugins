@@ -1003,8 +1003,9 @@ check('更新已有条目不受影响（同 name + overwrite）', () => {
 check('注入块写明「有同一件事的条目就更新它」', () => {
   const block = dedupStore.buildBlock(dedupCwd)
   assert.match(block, /写入前先 `memory_search` 查重/)
-  assert.match(block, /已有说的是同一件事的条目就更新它/)
-  assert.match(block, /不要为同一事实新建近似条目/)
+  // 2026-12-09：头部从 14 行收到 5 行，语义不变，措辞改了，断言跟着放宽（别再钉死整句）
+  assert.match(block, /同一件事用 `memory_write` \+ `overwrite: true` 更新原条目/)
+  assert.match(block, /别新建近似条目/)
 })
 
 // ------------------------------------- memory_edit（2026-11-01 新增工具）

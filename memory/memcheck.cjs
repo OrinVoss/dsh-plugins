@@ -34,10 +34,21 @@ if (!fs.existsSync(home)) {
   process.exit(0)
 }
 
+// 预算默认取本包 patch 里的真实配置，别写死 32768：写死会让体检的百分比与注入块的实际
+// 占用对不上（2026-12-09：实际 36864 时报成 66%，设置页/注入块却是 59%）。
+function configuredBudget() {
+  try {
+    const cfg = fs.readFileSync(path.join(__dirname, 'cordis.patch.yml'), 'utf8')
+    const m = /maxBlockBytes:\s*(\d+)/.exec(cfg)
+    if (m) return Number(m[1])
+  } catch { /* 读不到就用旧默认 */ }
+  return 32768
+}
+
 const report = health.analyze({
   home,
   agentsPath: path.join(path.dirname(home), 'AGENTS.md'),
-  maxBlockBytes: num('--max-block-bytes', 32768),
+  maxBlockBytes: num('--max-block-bytes', configuredBudget()),
   threshold: num('--threshold', health.DEFAULT_THRESHOLD),
   limit: num('--limit', health.DEFAULT_LIMIT),
   staleDays: num('--stale-days', health.DEFAULT_STALE_DAYS)

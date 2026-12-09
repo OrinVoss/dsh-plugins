@@ -1201,9 +1201,11 @@ function createStore(options) {
     return b.filter((c) => t.includes(c)).length / b.length >= 0.9
   }
 
-  /** 注入块里的一行条目：优先 brief（≤12 字压缩摘要），退到完整摘要；见 README §12.2 / §12.3。 */
-  function entryLine(e) {
-    const brief = useBrief ? readBrief(home, e.target) : ''
+  /** 注入块里的一行条目：优先 brief（≤12 字压缩摘要），退到完整摘要；见 README §12.2 / §12.3。
+   *  root 是条目所在板块的根（全局 = home，Agent 分区 = agents/<id>/）。读错根会让 brief 查找
+   *  全部失败、静默退回长 description——2026-12-09 修的就是这个（Agent 分区曾因此占 7.6KB/28 条）。 */
+  function entryLine(e, root = home) {
+    const brief = useBrief ? readBrief(root, e.target) : ''
     let sum = brief || e.summary
     if (brief && dropRedundantBrief && briefCoveredByTitle(e.title, brief)) sum = ''
     const sec = !groupHeadingsInIndex && e.section && e.section !== DEFAULT_SECTION
@@ -1217,7 +1219,7 @@ function createStore(options) {
    * · groupHeadingsInIndex 开着时，分组只写一次 `### 标题`（INDEX.md 里同组是连续的，顺序扫描即可）；
    * · 截断按「分组标题 + 行」整块判断，不会留下只有标题没有条目的空组。
    */
-  function renderBodyLines(entries, budget, emptyText) {
+  function renderBodyLines(entries, budget, emptyText, root = home) {
     if (!entries.length) return { lines: [emptyText], truncated: false, omitted: 0 }
     const size = (s) => Buffer.byteLength(s, 'utf8') + 1
     const lines = []
@@ -1228,7 +1230,7 @@ function createStore(options) {
       const sec = e.section || DEFAULT_SECTION
       const chunk = []
       if (groupHeadingsInIndex && sec !== lastSec) chunk.push(`### ${sec}`)
-      chunk.push(entryLine(e))
+      chunk.push(entryLine(e, root))
       const bytes = chunk.reduce((a, l) => a + size(l), 0)
       if (used + bytes > budget && lines.length > 0) {
         return { lines, truncated: true, omitted: entries.length - i }
@@ -1247,19 +1249,11 @@ function createStore(options) {
     lines.push('## 长期记忆库（dsh-memory 自动维护，请勿手改本区块）')
     lines.push('')
     lines.push(`- 记忆根目录：\`${home}\``)
-    lines.push('- 任务涉及本机环境 / 网络 / 工具链 / 用户偏好 / 交付物技巧时，先看下面的全局索引；')
-    lines.push('  需要细节时用 `memory_search`（关键词检索，直接返回正文）或 `memory_read`（按名字精确读），')
-    lines.push('  也可以直接 `read` 索引里给出的相对路径。**不要整库通读。**')
-    lines.push('- 记忆分三个板块：**全局**（换任何工作区、换任何 Agent 都成立）、**项目**（只对当前工作区成立）、')
-    lines.push('  **Agent 专属**（只对本 Agent 的架构/配置/运维成立，如 DSH 插件与 DSH 本身的记忆）。')
-    lines.push('- 新学到「换项目也成立」的事实 → `memory_write` 且 `scope: "global"`；')
-    lines.push('  只对当前工作区成立的 → `scope: "project"`（按会话 cwd 自动归档，不必手填路径）；')
-    if (agentId) {
-      lines.push(`  只对 DSH 这个 Agent 成立的 → \`scope: "agent"\`（落进 \`agents/${agentId}/\` 分区）。`)
-    }
-    lines.push('  写入前先 `memory_search` 查重（不带 query 只列索引，最适合先扫有没有同主题条目）；')
-    lines.push('  **已有说的是同一件事的条目就更新它**（`memory_write` 带 `overwrite: true`、保留原 name），')
-    lines.push('  不要为同一事实新建近似条目——重复条目会撑大索引与注入块、还会分散检索命中。')
+    lines.push('- 用前先看索引；要细节用 `memory_search`（返回正文）/ `memory_read`（按 name），或直接 read 下列相对路径。**不要整库通读。**')
+    lines.push('- 三板块：**全局**（换任何工作区 / 任何 Agent 都成立）、**项目**（只对本工作区）、**Agent 专属**（只对本 Agent 成立）。')
+    lines.push('- 写入：换项目也成立 → `scope:"global"`；只对本工作区 → `scope:"project"`'
+      + (agentId ? `；只对 DSH 这个 Agent 成立 → \`scope:"agent"\`。` : '。'))
+    lines.push('- 写入前先 `memory_search` 查重（不带 query 只列索引）；同一件事用 `memory_write` + `overwrite: true` 更新原条目，别新建近似条目。')
     lines.push('')
     lines.push('### 全局记忆索引')
     lines.push('')
@@ -1280,7 +1274,7 @@ function createStore(options) {
       lines.push('')
       const agentHeaderBytes = Buffer.byteLength(lines.join('\n'), 'utf8')
       const agentBudget = Math.max(256, maxBlockBytes - agentHeaderBytes - 128)
-      const agentBody = renderBodyLines(a.entries, agentBudget, '（空——这个分区还没有条目）')
+      const agentBody = renderBodyLines(a.entries, agentBudget, '（空——这个分区还没有条目）', a.dir)
       lines.push(agentBody.lines.join('\n'))
       if (agentBody.truncated) {
         lines.push(`（分区索引超预算，此处省略 ${agentBody.omitted} 条；完整内容见 \`${a.indexFile}\`）`)
