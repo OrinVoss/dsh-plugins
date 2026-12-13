@@ -175,7 +175,10 @@ check('编辑框自增高', /scrollHeight \+ node\.offsetHeight - node\.clientHe
 check('prompt 传真的 AbortSignal', /AbortSignal\.timeout\(/.test(host))
 check('prompt 失败有日志与回传', /promptError/.test(host) && /prompt 失败/.test(host))
 check('state 暴露 recentOps / liveSessions', /recentOps/.test(host) && /liveSessions/.test(host))
-check('转发官方 props', /React\.createElement\(Original, props\)/.test(client))
+check('转发官方 props（并兜住 renderSlot / renderSlotChain 两个注入名）',
+  /React\.createElement\(Original, \{ \.\.\.props, \.\.\.slotFallbacks \}\)/.test(client) &&
+  /if \(typeof props\.renderSlot !== 'function'\)/.test(client) &&
+  /if \(typeof props\.renderSlotChain !== 'function'\)/.test(client))
 check('样式自带 data-plugin', /setAttribute\('data-plugin'/.test(client))
 
 // 5) 撤回确认弹窗：必须是自绘的 DSH 原生风格，不能用系统框

@@ -1,0 +1,12 @@
+{
+  "name": "dsh-tool-trim",
+  "version": "0.1.0",
+  "private": true,
+  "description": "按 Agent 预设裁剪宿主层工具：在 agent 自己的作用域上挂 tools.restrict({deny})，只作用于 config.presets 里列出的预设。",
+  "icon": "./icon.svg",
+  "main": "host.js",
+  "type": "commonjs",
+  "exports": { ".": "./host.js", "./package.json": "./package.json" },
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } },
+  "files": ["host.js", "cordis.patch.yml", "icon.svg", "README.md"]
+}

@@ -645,10 +645,30 @@ window.__ModuleLoader__.load({
          */
         const renderOriginal = () => {
           if (Original === undefined) return null
+          /**
+           * 渲染官方组件用的 props 兜底（2026-12-13，DSH 0.3.0-rc.1 真机事故）。
+           *
+           * 0.2.2-rc.3 时代官方 `user` 条目用 `children` 声明子槽，运行时只给声明了
+           * `children` 的条目注入 `renderSlotChain`；我们现在把官方 children 复制过去会撞
+           * "子槽已声明"校验（日志 `register-children: ... is already declared`），于是
+           * 降级成不带 children 注册 → **两个注入 prop 都没有**。
+           *
+           * 0.3.0 的官方 `UserMessageNodeView` 改成无条件调用 `renderSlot(...)`（名字变了，
+           * 从 renderSlotChain → renderSlot），于是渲染即抛
+           *   TypeError: renderSlot is not a function
+           * → slot core 把条目记进 abdicated（你看到的 `slot entry crashed in
+           * 'conversation.chat.node'`）→ 退回无按钮的原始渲染，撤回/编辑整块消失。
+           *
+           * 所以这里不依赖 children 复制是否成功：**两个名字都兜**，缺失时给返回 null 的降级实现。
+           * 用 `typeof !== 'function'` 判断而不是 `??=`，因为 props 里可能显式是 undefined。
+           */
+          const slotFallbacks = {}
+          if (typeof props.renderSlot !== 'function') slotFallbacks.renderSlot = () => null
+          if (typeof props.renderSlotChain !== 'function') slotFallbacks.renderSlotChain = () => null
           return React.createElement(OriginalBoundary, {
-            fallback: React.createElement(Original, { ...props, renderSlotChain: () => null }),
+            fallback: React.createElement(Original, { ...props, ...slotFallbacks }),
             onError: (error) => report('original-render', error),
-          }, React.createElement(Original, props))
+          }, React.createElement(Original, { ...props, ...slotFallbacks }))
         }
 
         /**
@@ -1128,9 +1148,15 @@ window.__ModuleLoader__.load({
           return false
         }
         registeredSignature = signatureOf(official)
+        const missing = []
+        if (official.locale === undefined) missing.push('locale')
+        if (official.inject === undefined) missing.push('inject')
+        if (official.children === undefined) missing.push('children')
         report('ready-late', new Error(
-          'v=17 registered user shadow;' +
-          ` officialLocale=${String(official.locale)} officialInject=${typeof official.inject}`,
+          'v=18 registered user shadow;' +
+          ` officialLocale=${String(official.locale)} officialInject=${typeof official.inject}` +
+          ` officialChildren=${official.children === undefined ? 'undefined' : 'some'}` +
+          (missing.length === 0 ? '' : ` MISSING=${missing.join(',')}`),
         ))
         return true
       }
@@ -1143,10 +1169,24 @@ window.__ModuleLoader__.load({
        *     就会在自己触发的这一轮里反复注销重建；
        *  2. **同轮重注册**：同一轮事件里 dispose 之后立刻 register，slot core 仍认为
        *     同 key 同优先级已存在（dispose 要等这一轮结束才生效）→ 抛 already has an entry。
+       *
+       * 2026-12-13 补（0.3.0 真机）：客户端半边可能先于 ui-chat 执行，那时官方条目**还没进账本**，
+       * 旧实现在 `official === undefined` 时直接 return —— 官方条目后来进账本时**永远不会重注册**，
+       * 遮蔽条就一直带着空 locale / 空 inject（日志 captured=0 officialUser=none
+       * officialInject=undefined），官方组件需要的 props 全缺，按钮出不来。
+       * 现在：官方没出现时排有限次重试，出现后按指纹重注册一次。
        */
+      let pendingRetries = 0
       const refreshRegistration = () => {
         const official = resolveEntry('user')
-        if (official === undefined) return
+        if (official === undefined) {
+          if (pendingRetries >= 20) return
+          pendingRetries += 1
+          window.setTimeout(() => {
+            try { refreshRegistration() } catch (error) { report('late-register', error) }
+          }, 50)
+          return
+        }
         if (registration !== null && signatureOf(official) === registeredSignature) return
         disposeRegistration()
         window.setTimeout(() => {

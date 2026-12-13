@@ -1,0 +1,34 @@
+# dsh-tool-trim —— 宿主层的「按预设裁工具」插件。
+# 为什么必须在宿主层：tools.restrict() 按**作用域链**生效，而 Agent 预设的 PresetTree 与
+# agent 作用域是**并列**的（预设只能加不能减）——从预设插件里挂永远进不了 agent 的工具作用域
+# （2026-12-13 在 basic 预设上连续踩了三次，日志在 %TEMP%\dsh-basic-preset.log）。
+# 宿主层插件是 agent 作用域的祖先，所以能挂上。
+- insert:
+    - id: tool-trim
+      name: dsh-tool-trim
+      config:
+        presets: ['basic']
+        deny:
+          - memory_write
+          - memory_search
+          - memory_read
+          - memory_forget
+          - memory_edit
+          - skill
+          - list_mcp_resources
+          - list_mcp_resource_templates
+          - read_mcp_resource
+          - create_worktree
+          - load_workspace_dependencies
+          - dsh_peer_pair_start
+          - dsh_peer_pair_claim
+          - dsh_peer_send
+          - dsh_peer_inbox
+          - dsh_peer_status
+          - report_progress
+          - blender_inspect
+          - blender_op
+          - blender_py
+          - blender_run
+          - blender_see
+          - blender_session
